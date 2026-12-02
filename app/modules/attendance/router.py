@@ -6,7 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.deps import get_current_user
+from app.core.deps import require_roles, resolve_owner_id
 from app.modules.attendance.models import Attendance
 from app.modules.attendance.schemas import (
     BatchAttendanceRequest,
@@ -22,6 +22,10 @@ from app.modules.auth.models import User
 from app.modules.students.models import Classroom, Student
 
 router = APIRouter(prefix="/attendance", tags=["attendance"])
+
+
+def _owner_filter(owner_id: uuid.UUID | None):
+    return Attendance.owner_id == owner_id if owner_id is not None else Attendance.owner_id.is_(None)
 
 
 def _compute_counts(statuses: list[str | None]) -> StatusCounts:
@@ -44,9 +48,10 @@ def _compute_counts(statuses: list[str | None]) -> StatusCounts:
 def get_daily_attendance(
     classroom_id: uuid.UUID = Query(...),
     attendance_date: date = Query(..., alias="date"),
-    _: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin", "petugas", "pengguna")),
     db: Session = Depends(get_db),
 ):
+    owner_id = resolve_owner_id(current_user)
     classroom = db.get(Classroom, classroom_id)
     if not classroom:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Kelas tidak ditemukan.")
@@ -62,6 +67,7 @@ def get_daily_attendance(
         rec.student_id: rec
         for rec in db.scalars(
             select(Attendance).where(
+                _owner_filter(owner_id),
                 Attendance.classroom_id == classroom_id,
                 Attendance.attendance_date == attendance_date,
             )
@@ -99,9 +105,10 @@ def get_monthly_attendance(
     classroom_id: uuid.UUID = Query(...),
     year: int = Query(..., ge=2020, le=2100),
     month: int = Query(..., ge=1, le=12),
-    _: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin", "petugas", "pengguna")),
     db: Session = Depends(get_db),
 ):
+    owner_id = resolve_owner_id(current_user)
     classroom = db.get(Classroom, classroom_id)
     if not classroom:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Kelas tidak ditemukan.")
@@ -121,6 +128,7 @@ def get_monthly_attendance(
         db.scalars(
             select(Attendance)
             .where(
+                _owner_filter(owner_id),
                 Attendance.classroom_id == classroom_id,
                 Attendance.attendance_date >= start_date,
                 Attendance.attendance_date <= end_date,
@@ -157,9 +165,10 @@ def get_monthly_attendance(
 @router.put("/batch", response_model=BatchAttendanceResponse)
 def upsert_batch_attendance(
     payload: BatchAttendanceRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin", "petugas", "pengguna")),
     db: Session = Depends(get_db),
 ):
+    owner_id = resolve_owner_id(current_user)
     classroom = db.get(Classroom, payload.classroom_id)
     if not classroom:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Kelas tidak ditemukan.")
@@ -174,6 +183,7 @@ def upsert_batch_attendance(
         rec.student_id: rec
         for rec in db.scalars(
             select(Attendance).where(
+                _owner_filter(owner_id),
                 Attendance.classroom_id == payload.classroom_id,
                 Attendance.attendance_date == payload.attendance_date,
             )
@@ -200,6 +210,7 @@ def upsert_batch_attendance(
             else:
                 db.add(
                     Attendance(
+                        owner_id=owner_id,
                         student_id=item.student_id,
                         classroom_id=payload.classroom_id,
                         attendance_date=payload.attendance_date,

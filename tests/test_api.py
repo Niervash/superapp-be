@@ -317,3 +317,44 @@ def test_pengguna_role_shares_students_but_isolates_grades(client: TestClient):
     assert u2_acc["rows"][0]["uh1"] == 60
     assert u2_acc["rows"][0]["average"] == 60.0
 
+    # Each 'pengguna' also has isolated attendance & reports for the same shared student
+    assert client.put(
+        "/api/attendance/batch",
+        json={
+            "classroom_id": cls_id,
+            "attendance_date": "2026-07-13",
+            "records": [{"student_id": student["id"], "status": "H"}],
+        },
+        headers=u1_headers,
+    ).status_code == 200
+
+    # pengguna 2 must NOT see pengguna 1's attendance in daily, monthly, or recap
+    u2_daily_before = client.get(
+        f"/api/attendance/daily?classroom_id={cls_id}&date=2026-07-13", headers=u2_headers
+    ).json()
+    assert u2_daily_before["is_saved"] is False
+    assert u2_daily_before["students"][0]["status"] is None
+
+    u2_recap_before = client.get(
+        f"/api/reports/recap?period=month&year=2026&month=7&classroom_id={cls_id}", headers=u2_headers
+    ).json()
+    assert u2_recap_before["totals"]["total_filled"] == 0
+
+    # pengguna 2 marks S on the same date; pengguna 1 still sees H
+    assert client.put(
+        "/api/attendance/batch",
+        json={
+            "classroom_id": cls_id,
+            "attendance_date": "2026-07-13",
+            "records": [{"student_id": student["id"], "status": "S"}],
+        },
+        headers=u2_headers,
+    ).status_code == 200
+
+    u1_daily = client.get(f"/api/attendance/daily?classroom_id={cls_id}&date=2026-07-13", headers=u1_headers).json()
+    u2_daily = client.get(f"/api/attendance/daily?classroom_id={cls_id}&date=2026-07-13", headers=u2_headers).json()
+    adm_daily = client.get(f"/api/attendance/daily?classroom_id={cls_id}&date=2026-07-13", headers=admin_headers).json()
+    assert u1_daily["students"][0]["status"] == "H"
+    assert u2_daily["students"][0]["status"] == "S"
+    assert adm_daily["students"][0]["status"] is None
+

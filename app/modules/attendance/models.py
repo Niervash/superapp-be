@@ -1,6 +1,6 @@
 import uuid
 from datetime import UTC, date, datetime
-from sqlalchemy import Date, DateTime, ForeignKey, String, Text, UniqueConstraint
+from sqlalchemy import Date, DateTime, ForeignKey, Index, String, Text, text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -8,14 +8,31 @@ from app.core.database import Base
 
 
 class Attendance(Base):
-    """Daily attendance record: one record per student per date."""
+    """Daily attendance record: one record per student per date (and per owner for 'pengguna')."""
 
     __tablename__ = "attendances"
     __table_args__ = (
-        UniqueConstraint("student_id", "attendance_date", name="uq_attendance_student_date"),
+        Index(
+            "uq_attendance_shared_student_date",
+            "student_id",
+            "attendance_date",
+            unique=True,
+            postgresql_where=text("owner_id IS NULL"),
+        ),
+        Index(
+            "uq_attendance_owner_student_date",
+            "owner_id",
+            "student_id",
+            "attendance_date",
+            unique=True,
+            postgresql_where=text("owner_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    owner_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), index=True, nullable=True
+    )
     student_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("students.id", ondelete="RESTRICT"), index=True, nullable=False
     )

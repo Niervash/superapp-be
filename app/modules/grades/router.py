@@ -5,7 +5,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.deps import get_current_user
+from app.core.deps import require_roles, resolve_owner_id
 from app.modules.auth.models import User
 from app.modules.grades.models import StudentGrade
 from app.modules.grades.schemas import (
@@ -20,11 +20,6 @@ from app.modules.students.models import Classroom, Student
 from app.modules.students.schemas import normalize_name
 
 router = APIRouter(prefix="/grades", tags=["grades"])
-
-
-def _resolve_grade_owner_id(user: User) -> uuid.UUID | None:
-    """Isolate grades per user for 'pengguna' role; 'admin' and 'petugas' share NULL owner_id."""
-    return user.id if user.role == "pengguna" else None
 
 
 def _owner_filter(owner_id: uuid.UUID | None):
@@ -49,10 +44,10 @@ def get_uh_grades(
     uh_number: int = Query(..., ge=1, le=6),
     classroom_id: uuid.UUID | None = Query(default=None),
     q: str | None = Query(default=None),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin", "petugas", "pengguna")),
     db: Session = Depends(get_db),
 ):
-    owner_id = _resolve_grade_owner_id(current_user)
+    owner_id = resolve_owner_id(current_user)
     student_rows = _query_active_students(db, classroom_id, q)
     student_ids = [s.id for s, _ in student_rows]
 
@@ -98,7 +93,7 @@ def get_uh_grades(
 @router.put("/uh/batch", response_model=BatchUhGradeResponse)
 def upsert_uh_grades_batch(
     payload: BatchUhGradeRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin", "petugas", "pengguna")),
     db: Session = Depends(get_db),
 ):
     student_ids = [item.student_id for item in payload.records]
@@ -114,7 +109,7 @@ def upsert_uh_grades_batch(
             detail="Ada siswa yang tidak ditemukan atau tidak aktif.",
         )
 
-    owner_id = _resolve_grade_owner_id(current_user)
+    owner_id = resolve_owner_id(current_user)
     existing_map = {
         g.student_id: g
         for g in db.scalars(
@@ -165,10 +160,10 @@ def upsert_uh_grades_batch(
 def get_grades_accumulation(
     classroom_id: uuid.UUID | None = Query(default=None),
     q: str | None = Query(default=None),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin", "petugas", "pengguna")),
     db: Session = Depends(get_db),
 ):
-    owner_id = _resolve_grade_owner_id(current_user)
+    owner_id = resolve_owner_id(current_user)
     student_rows = _query_active_students(db, classroom_id, q)
     student_ids = [s.id for s, _ in student_rows]
 

@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.deps import get_current_user
+from app.core.deps import require_roles, resolve_owner_id
 from app.modules.attendance.models import Attendance
 from app.modules.auth.models import User
 from app.modules.reports.schemas import (
@@ -52,6 +52,7 @@ def _band_for_pct(pct: float | None) -> AttendanceBand:
 
 def _build_recap(
     db: Session,
+    owner_id: uuid.UUID | None,
     period: RecapPeriod,
     year: int,
     month: int,
@@ -79,7 +80,11 @@ def _build_recap(
     }
 
     if student_ids:
+        owner_clause = (
+            Attendance.owner_id == owner_id if owner_id is not None else Attendance.owner_id.is_(None)
+        )
         att_stmt = select(Attendance).where(
+            owner_clause,
             Attendance.student_id.in_(student_ids),
             Attendance.attendance_date >= start_date,
             Attendance.attendance_date <= end_date,
@@ -141,10 +146,10 @@ def get_recap(
     classroom_id: uuid.UUID | None = Query(default=None),
     status_filter: str | None = Query(default=None, alias="status"),
     q: str | None = Query(default=None),
-    _: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin", "petugas", "pengguna")),
     db: Session = Depends(get_db),
 ):
-    return _build_recap(db, period, year, month, classroom_id, status_filter, q)
+    return _build_recap(db, resolve_owner_id(current_user), period, year, month, classroom_id, status_filter, q)
 
 
 @router.get("/export.csv")
@@ -155,10 +160,10 @@ def export_recap_csv(
     classroom_id: uuid.UUID | None = Query(default=None),
     status_filter: str | None = Query(default=None, alias="status"),
     q: str | None = Query(default=None),
-    _: User = Depends(get_current_user),
+    current_user: User = Depends(require_roles("admin", "petugas", "pengguna")),
     db: Session = Depends(get_db),
 ):
-    recap = _build_recap(db, period, year, month, classroom_id, status_filter, q)
+    recap = _build_recap(db, resolve_owner_id(current_user), period, year, month, classroom_id, status_filter, q)
 
     buf = io.StringIO()
     # UTF-8 BOM for clean Excel compatibility
