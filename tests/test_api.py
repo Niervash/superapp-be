@@ -30,7 +30,11 @@ def client(db_engine):
     # Clean all tables between tests
     with db_engine.begin() as conn:
         conn.execute(
-            text("TRUNCATE TABLE student_grades, import_runs, attendances, students, classrooms, users RESTART IDENTITY CASCADE")
+            text(
+                "TRUNCATE TABLE teacher_assignment_subjects, teacher_assignment_classrooms, "
+                "teacher_assignments, subjects, student_grades, import_runs, attendances, "
+                "students, classrooms, education_levels, users RESTART IDENTITY CASCADE"
+            )
         )
 
     with TestingSessionLocal() as db:
@@ -357,4 +361,160 @@ def test_pengguna_role_shares_students_but_isolates_grades(client: TestClient):
     assert u1_daily["students"][0]["status"] == "H"
     assert u2_daily["students"][0]["status"] == "S"
     assert adm_daily["students"][0]["status"] is None
+
+
+def test_teaching_management_and_assignments(client: TestClient):
+    admin_headers = _login(client, "admin", "admin123")
+    petugas_headers = _login(client, "petugas", "petugas123")
+
+    # Non-admin must be blocked from teaching management endpoints
+    assert client.get("/api/teaching/levels", headers=petugas_headers).status_code == 403
+    assert client.get("/api/teaching/subjects", headers=petugas_headers).status_code == 403
+    assert client.get("/api/teaching/assignments", headers=petugas_headers).status_code == 403
+
+    # Create SD & SMP levels
+    sd = client.post(
+        "/api/teaching/levels",
+        json={"code": "SD", "name": "Sekolah Dasar", "min_grade": 1, "max_grade": 6},
+        headers=admin_headers,
+    ).json()
+    smp = client.post(
+        "/api/teaching/levels",
+        json={"code": "SMP", "name": "Sekolah Menengah Pertama", "min_grade": 7, "max_grade": 9},
+        headers=admin_headers,
+    ).json()
+
+    # Create classrooms linked to existing Classroom table with jenjang + grade_level
+    bad_cls = client.post(
+        "/api/classrooms",
+        json={"name": "SD Invalid", "education_level_id": sd["id"], "grade_level": 8},
+        headers=admin_headers,
+    )
+    assert bad_cls.status_code == 400
+
+    cls_1 = client.post(
+        "/api/classrooms",
+        json={"name": "1A Sweden", "education_level_id": sd["id"], "grade_level": 1, "academic_year": "2026/2027"},
+        headers=admin_headers,
+    ).json()
+    cls_2 = client.post(
+        "/api/classrooms",
+        json={"name": "2A Iceland", "education_level_id": sd["id"], "grade_level": 2, "academic_year": "2026/2027"},
+        headers=admin_headers,
+    ).json()
+    cls_smp = client.post(
+        "/api/classrooms",
+        json={"name": "7A Finland", "education_level_id": smp["id"], "grade_level": 7, "academic_year": "2026/2027"},
+        headers=admin_headers,
+    ).json()
+
+    # Create subjects & test duplicate + deactivation
+    mtk = client.post("/api/teaching/subjects", json={"code": "MTK", "name": "Matematika"}, headers=admin_headers).json()
+    ipa = client.post("/api/teaching/subjects", json={"code": "IPA", "name": "Ilmu Pengetahuan Alam"}, headers=admin_headers).json()
+    inactive_subj = client.post("/api/teaching/subjects", json={"code": "NON", "name": "Nonaktif Mapel"}, headers=admin_headers).json()
+    assert (
+        client.patch(f"/api/teaching/subjects/{inactive_subj['id']}", json={"active": False}, headers=admin_headers).status_code
+        == 200
+    )
+
+    dup_subj = client.post("/api/teaching/subjects", json={"name": "matematika"}, headers=admin_headers)
+    assert dup_subj.status_code == 409
+
+    # Create a teacher ('pengguna') user and fetch petugas user id
+    guru = client.post(
+        "/api/auth/users",
+        json={"name": "Guru Budi", "username": "gurubudi", "password": "password123", "role": "pengguna"},
+        headers=admin_headers,
+    ).json()
+    users = client.get("/api/auth/users", headers=admin_headers).json()
+    petugas_user = next(u for u in users if u["username"] == "petugas")
+
+    # Reject assignment to non-pengguna user (petugas)
+    reject_role = client.post(
+        "/api/teaching/assignments",
+        json={
+            "teacher_id": petugas_user["id"],
+            "education_level_id": sd["id"],
+            "academic_year": "2026/2027",
+            "classroom_ids": [cls_1["id"]],
+            "subject_ids": [mtk["id"]],
+        },
+        headers=admin_headers,
+    )
+    assert reject_role.status_code == 400
+
+    # Reject inactive subject
+    reject_inactive = client.post(
+        "/api/teaching/assignments",
+        json={
+            "teacher_id": guru["id"],
+            "education_level_id": sd["id"],
+            "academic_year": "2026/2027",
+            "classroom_ids": [cls_1["id"]],
+            "subject_ids": [inactive_subj["id"]],
+        },
+        headers=admin_headers,
+    )
+    assert reject_inactive.status_code == 400
+
+    # Reject classroom from wrong jenjang (SMP class in SD assignment)
+    reject_mismatch = client.post(
+        "/api/teaching/assignments",
+        json={
+            "teacher_id": guru["id"],
+            "education_level_id": sd["id"],
+            "academic_year": "2026/2027",
+            "classroom_ids": [cls_smp["id"]],
+            "subject_ids": [mtk["id"]],
+        },
+        headers=admin_headers,
+    )
+    assert reject_mismatch.status_code == 400
+
+    # Create valid multi-class & multi-subject assignment for Guru Budi
+    created = client.post(
+        "/api/teaching/assignments",
+        json={
+            "teacher_id": guru["id"],
+            "education_level_id": sd["id"],
+            "academic_year": "2026/2027",
+            "classroom_ids": [cls_1["id"], cls_2["id"]],
+            "subject_ids": [mtk["id"], ipa["id"]],
+            "notes": "Guru kelas & mapel SD",
+        },
+        headers=admin_headers,
+    )
+    assert created.status_code == 201
+    asg = created.json()
+    assert len(asg["classrooms"]) == 2
+    assert len(asg["subjects"]) == 2
+
+    # Duplicate assignment for same (teacher, level, year) must return 409
+    dup_asg = client.post(
+        "/api/teaching/assignments",
+        json={
+            "teacher_id": guru["id"],
+            "education_level_id": sd["id"],
+            "academic_year": "2026/2027",
+            "classroom_ids": [cls_1["id"]],
+            "subject_ids": [mtk["id"]],
+        },
+        headers=admin_headers,
+    )
+    assert dup_asg.status_code == 409
+
+    # Filter assignments by name and subject
+    filtered = client.get(f"/api/teaching/assignments?q=Budi&subject_id={ipa['id']}", headers=admin_headers).json()
+    assert len(filtered) == 1
+    assert filtered[0]["teacher_name"] == "Guru Budi"
+
+    # Update assignment to 1 classroom & 1 subject
+    updated = client.patch(
+        f"/api/teaching/assignments/{asg['id']}",
+        json={"classroom_ids": [cls_1["id"]], "subject_ids": [mtk["id"]]},
+        headers=admin_headers,
+    )
+    assert updated.status_code == 200
+    assert len(updated.json()["classrooms"]) == 1
+    assert len(updated.json()["subjects"]) == 1
 

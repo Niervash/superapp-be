@@ -14,6 +14,10 @@ class ClassroomOut(BaseModel):
     name: str
     homeroom_teacher: str | None
     academic_year: str
+    education_level_id: uuid.UUID | None = None
+    education_level_code: str | None = None
+    education_level_name: str | None = None
+    grade_level: int | None = None
     active: bool
     student_count: int = 0
     created_at: datetime
@@ -25,12 +29,16 @@ class ClassroomCreate(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     homeroom_teacher: str | None = Field(default=None, max_length=150)
     academic_year: str = Field(default="2026/2027", max_length=30)
+    education_level_id: uuid.UUID | None = None
+    grade_level: int | None = Field(default=None, ge=1, le=12)
 
 
 class ClassroomUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=120)
     homeroom_teacher: str | None = Field(default=None, max_length=150)
     academic_year: str | None = Field(default=None, max_length=30)
+    education_level_id: uuid.UUID | None = None
+    grade_level: int | None = Field(default=None, ge=1, le=12)
     active: bool | None = None
 
 

@@ -4,5 +4,25 @@ from app.modules.auth.models import User
 from app.modules.grades.models import StudentGrade
 from app.modules.importer.models import ImportRun
 from app.modules.students.models import Classroom, Student
+from app.modules.teaching.models import (
+    EducationLevel,
+    Subject,
+    TeacherAssignment,
+    teacher_assignment_classrooms,
+    teacher_assignment_subjects,
+)
 
-__all__ = ["Base", "User", "Classroom", "Student", "Attendance", "ImportRun", "StudentGrade"]
+__all__ = [
+    "Base",
+    "User",
+    "Classroom",
+    "Student",
+    "Attendance",
+    "ImportRun",
+    "StudentGrade",
+    "EducationLevel",
+    "Subject",
+    "TeacherAssignment",
+    "teacher_assignment_classrooms",
+    "teacher_assignment_subjects",
+]

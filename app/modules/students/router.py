@@ -1,12 +1,13 @@
 import uuid
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from app.core.database import get_db
 from app.core.deps import get_current_user, require_admin
 from app.modules.auth.models import User
 from app.modules.students.models import Classroom, Student
+from app.modules.teaching.models import EducationLevel
 from app.modules.students.schemas import (
     ClassroomCreate,
     ClassroomOut,
@@ -21,16 +22,55 @@ from app.modules.students.schemas import (
 router = APIRouter(tags=["students"])
 
 
+def _classroom_to_out(c: Classroom, student_count: int) -> ClassroomOut:
+    return ClassroomOut(
+        id=c.id,
+        name=c.name,
+        homeroom_teacher=c.homeroom_teacher,
+        academic_year=c.academic_year,
+        education_level_id=c.education_level_id,
+        education_level_code=c.education_level.code if c.education_level else None,
+        education_level_name=c.education_level.name if c.education_level else None,
+        grade_level=c.grade_level,
+        active=c.active,
+        student_count=student_count,
+        created_at=c.created_at,
+    )
+
+
+def _validate_level_and_grade(
+    db: Session, education_level_id: uuid.UUID | None, grade_level: int | None
+) -> None:
+    if education_level_id is None:
+        return
+    level = db.get(EducationLevel, education_level_id)
+    if not level:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Jenjang pendidikan tidak ditemukan.")
+    if not level.active:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Jenjang {level.code} sedang nonaktif.",
+        )
+    if grade_level is not None and (grade_level < level.min_grade or grade_level > level.max_grade):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Tingkat kelas untuk jenjang {level.code} harus antara {level.min_grade} sampai {level.max_grade}.",
+        )
+
+
 @router.get("/classrooms", response_model=list[ClassroomOut])
 def list_classrooms(
     active_only: bool = Query(default=False),
+    education_level_id: uuid.UUID | None = Query(default=None),
     _: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    stmt = select(Classroom)
+    stmt = select(Classroom).options(joinedload(Classroom.education_level))
     if active_only:
         stmt = stmt.where(Classroom.active.is_(True))
-    classrooms = list(db.scalars(stmt.order_by(Classroom.name.asc())).all())
+    if education_level_id is not None:
+        stmt = stmt.where(Classroom.education_level_id == education_level_id)
+    classrooms = list(db.scalars(stmt.order_by(Classroom.grade_level.asc().nulls_last(), Classroom.name.asc())).all())
 
     counts = dict(
         db.execute(
@@ -39,18 +79,7 @@ def list_classrooms(
             .group_by(Student.classroom_id)
         ).all()
     )
-    return [
-        ClassroomOut(
-            id=c.id,
-            name=c.name,
-            homeroom_teacher=c.homeroom_teacher,
-            academic_year=c.academic_year,
-            active=c.active,
-            student_count=int(counts.get(c.id, 0)),
-            created_at=c.created_at,
-        )
-        for c in classrooms
-    ]
+    return [_classroom_to_out(c, int(counts.get(c.id, 0))) for c in classrooms]
 
 
 @router.post("/classrooms", response_model=ClassroomOut, status_code=status.HTTP_201_CREATED)
@@ -64,24 +93,20 @@ def create_classroom(
     if existing:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Nama kelas sudah terdaftar.")
 
+    _validate_level_and_grade(db, payload.education_level_id, payload.grade_level)
+
     classroom = Classroom(
         name=clean_name,
         homeroom_teacher=payload.homeroom_teacher.strip() if payload.homeroom_teacher else None,
         academic_year=payload.academic_year.strip(),
+        education_level_id=payload.education_level_id,
+        grade_level=payload.grade_level,
         active=True,
     )
     db.add(classroom)
     db.commit()
     db.refresh(classroom)
-    return ClassroomOut(
-        id=classroom.id,
-        name=classroom.name,
-        homeroom_teacher=classroom.homeroom_teacher,
-        academic_year=classroom.academic_year,
-        active=classroom.active,
-        student_count=0,
-        created_at=classroom.created_at,
-    )
+    return _classroom_to_out(classroom, 0)
 
 
 @router.patch("/classrooms/{classroom_id}", response_model=ClassroomOut)
@@ -107,23 +132,21 @@ def update_classroom(
         classroom.homeroom_teacher = payload.homeroom_teacher.strip() or None
     if payload.academic_year is not None:
         classroom.academic_year = payload.academic_year.strip()
+    if "education_level_id" in payload.model_fields_set:
+        classroom.education_level_id = payload.education_level_id
+    if "grade_level" in payload.model_fields_set:
+        classroom.grade_level = payload.grade_level
     if payload.active is not None:
         classroom.active = payload.active
+
+    _validate_level_and_grade(db, classroom.education_level_id, classroom.grade_level)
 
     db.commit()
     db.refresh(classroom)
     count = db.scalar(
         select(func.count(Student.id)).where(Student.classroom_id == classroom.id, Student.active.is_(True))
     )
-    return ClassroomOut(
-        id=classroom.id,
-        name=classroom.name,
-        homeroom_teacher=classroom.homeroom_teacher,
-        academic_year=classroom.academic_year,
-        active=classroom.active,
-        student_count=int(count or 0),
-        created_at=classroom.created_at,
-    )
+    return _classroom_to_out(classroom, int(count or 0))
 
 
 @router.get("/students", response_model=StudentListResponse)
