@@ -15,7 +15,7 @@ class Settings(BaseSettings):
     JWT_EXPIRE_MINUTES: int = 720
     COOKIE_NAME: str = "superapp_session"
     COOKIE_SECURE: bool = False
-    CORS_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173"
+    CORS_ORIGINS: str = "https://superapp-teal.vercel.app/,http://localhost:5173,http://127.0.0.1:5173"
 
     SEED_ADMIN_NAME: str = "Administrator"
     SEED_ADMIN_USERNAME: str = "admin"
