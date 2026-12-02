@@ -253,3 +253,67 @@ def test_grades_uh_and_accumulation(client: TestClient):
     assert acc_by_id[s2["id"]]["filled_count"] == 0
     assert acc_by_id[s2["id"]]["average"] is None
 
+
+def test_pengguna_role_shares_students_but_isolates_grades(client: TestClient):
+    admin_headers = _login(client, "admin", "admin123")
+
+    # Admin creates shared classroom & student
+    cls_res = client.post("/api/classrooms", json={"name": "Primary 4"}, headers=admin_headers)
+    assert cls_res.status_code == 201
+    cls_id = cls_res.json()["id"]
+    student = client.post("/api/students", json={"name": "Budi", "classroom_id": cls_id}, headers=admin_headers).json()
+
+    # Admin creates two 'pengguna' accounts
+    u1_res = client.post(
+        "/api/auth/users",
+        json={"name": "Guru A", "username": "gurua", "password": "password123", "role": "pengguna"},
+        headers=admin_headers,
+    )
+    u2_res = client.post(
+        "/api/auth/users",
+        json={"name": "Guru B", "username": "gurub", "password": "password123", "role": "pengguna"},
+        headers=admin_headers,
+    )
+    assert u1_res.status_code == 201, u1_res.text
+    assert u2_res.status_code == 201, u2_res.text
+
+    u1_headers = _login(client, "gurua", "password123")
+    u2_headers = _login(client, "gurub", "password123")
+
+    # 'pengguna' cannot manage users or classrooms
+    assert client.get("/api/auth/users", headers=u1_headers).status_code == 403
+    assert client.post("/api/classrooms", json={"name": "X"}, headers=u1_headers).status_code == 403
+
+    # Each role records a different UH 1 score for the same shared student
+    assert client.put(
+        "/api/grades/uh/batch",
+        json={"uh_number": 1, "records": [{"student_id": student["id"], "score": 85}]},
+        headers=u1_headers,
+    ).status_code == 200
+    assert client.put(
+        "/api/grades/uh/batch",
+        json={"uh_number": 1, "records": [{"student_id": student["id"], "score": 60}]},
+        headers=u2_headers,
+    ).status_code == 200
+    assert client.put(
+        "/api/grades/uh/batch",
+        json={"uh_number": 1, "records": [{"student_id": student["id"], "score": 95}]},
+        headers=admin_headers,
+    ).status_code == 200
+
+    # Verify strict isolation in UH view and Accumulation view
+    u1_uh = client.get(f"/api/grades/uh?uh_number=1&classroom_id={cls_id}", headers=u1_headers).json()
+    u2_uh = client.get(f"/api/grades/uh?uh_number=1&classroom_id={cls_id}", headers=u2_headers).json()
+    adm_uh = client.get(f"/api/grades/uh?uh_number=1&classroom_id={cls_id}", headers=admin_headers).json()
+
+    assert u1_uh["students"][0]["score"] == 85
+    assert u2_uh["students"][0]["score"] == 60
+    assert adm_uh["students"][0]["score"] == 95
+
+    u1_acc = client.get(f"/api/grades/accumulation?classroom_id={cls_id}", headers=u1_headers).json()
+    u2_acc = client.get(f"/api/grades/accumulation?classroom_id={cls_id}", headers=u2_headers).json()
+    assert u1_acc["rows"][0]["uh1"] == 85
+    assert u1_acc["rows"][0]["average"] == 85.0
+    assert u2_acc["rows"][0]["uh1"] == 60
+    assert u2_acc["rows"][0]["average"] == 60.0
+

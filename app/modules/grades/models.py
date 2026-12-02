@@ -1,6 +1,6 @@
 import uuid
 from datetime import UTC, datetime
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Integer, UniqueConstraint
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Integer, text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -8,16 +8,36 @@ from app.core.database import Base
 
 
 class StudentGrade(Base):
-    """Daily quiz (Ulangan Harian 1-6) score per student; null/absent row means not yet graded."""
+    """Daily quiz (Ulangan Harian 1-6) score per student; null/absent row means not yet graded.
+
+    owner_id is NULL for shared (admin/petugas) grades and set to user.id for isolated 'pengguna' grades.
+    """
 
     __tablename__ = "student_grades"
     __table_args__ = (
-        UniqueConstraint("student_id", "uh_number", name="uq_grade_student_uh"),
+        Index(
+            "uq_grade_shared_student_uh",
+            "student_id",
+            "uh_number",
+            unique=True,
+            postgresql_where=text("owner_id IS NULL"),
+        ),
+        Index(
+            "uq_grade_owner_student_uh",
+            "owner_id",
+            "student_id",
+            "uh_number",
+            unique=True,
+            postgresql_where=text("owner_id IS NOT NULL"),
+        ),
         CheckConstraint("uh_number >= 1 AND uh_number <= 6", name="ck_grade_uh_range"),
         CheckConstraint("score IS NULL OR (score >= 0 AND score <= 100)", name="ck_grade_score_range"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    owner_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), index=True, nullable=True
+    )
     student_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("students.id", ondelete="RESTRICT"), index=True, nullable=False
     )

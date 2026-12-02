@@ -9,11 +9,14 @@ class LoginRequest(BaseModel):
     password: str = Field(min_length=1, max_length=128)
 
 
+UserRole = Literal["admin", "petugas", "pengguna"]
+
+
 class UserOut(BaseModel):
     id: uuid.UUID
     name: str
     username: str
-    role: Literal["admin", "petugas"]
+    role: UserRole
     active: bool
     created_at: datetime
 
@@ -30,11 +33,11 @@ class UserCreate(BaseModel):
     name: str = Field(min_length=2, max_length=120)
     username: str = Field(min_length=3, max_length=80, pattern=r"^[a-zA-Z0-9_.-]+$")
     password: str = Field(min_length=6, max_length=128)
-    role: Literal["admin", "petugas"] = "petugas"
+    role: UserRole = "petugas"
 
 
 class UserUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=2, max_length=120)
-    role: Literal["admin", "petugas"] | None = None
+    role: UserRole | None = None
     active: bool | None = None
     password: str | None = Field(default=None, min_length=6, max_length=128)

@@ -22,6 +22,15 @@ from app.modules.students.schemas import normalize_name
 router = APIRouter(prefix="/grades", tags=["grades"])
 
 
+def _resolve_grade_owner_id(user: User) -> uuid.UUID | None:
+    """Isolate grades per user for 'pengguna' role; 'admin' and 'petugas' share NULL owner_id."""
+    return user.id if user.role == "pengguna" else None
+
+
+def _owner_filter(owner_id: uuid.UUID | None):
+    return StudentGrade.owner_id == owner_id if owner_id is not None else StudentGrade.owner_id.is_(None)
+
+
 def _query_active_students(db: Session, classroom_id: uuid.UUID | None, q: str | None):
     stmt = (
         select(Student, Classroom.name)
@@ -40,9 +49,10 @@ def get_uh_grades(
     uh_number: int = Query(..., ge=1, le=6),
     classroom_id: uuid.UUID | None = Query(default=None),
     q: str | None = Query(default=None),
-    _: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    owner_id = _resolve_grade_owner_id(current_user)
     student_rows = _query_active_students(db, classroom_id, q)
     student_ids = [s.id for s, _ in student_rows]
 
@@ -52,6 +62,7 @@ def get_uh_grades(
             g.student_id: g
             for g in db.scalars(
                 select(StudentGrade).where(
+                    _owner_filter(owner_id),
                     StudentGrade.uh_number == uh_number,
                     StudentGrade.student_id.in_(student_ids),
                 )
@@ -103,10 +114,12 @@ def upsert_uh_grades_batch(
             detail="Ada siswa yang tidak ditemukan atau tidak aktif.",
         )
 
+    owner_id = _resolve_grade_owner_id(current_user)
     existing_map = {
         g.student_id: g
         for g in db.scalars(
             select(StudentGrade).where(
+                _owner_filter(owner_id),
                 StudentGrade.uh_number == payload.uh_number,
                 StudentGrade.student_id.in_(student_ids),
             )
@@ -126,6 +139,7 @@ def upsert_uh_grades_batch(
             elif item.score is not None:
                 db.add(
                     StudentGrade(
+                        owner_id=owner_id,
                         student_id=item.student_id,
                         classroom_id=student.classroom_id,
                         uh_number=payload.uh_number,
@@ -151,16 +165,20 @@ def upsert_uh_grades_batch(
 def get_grades_accumulation(
     classroom_id: uuid.UUID | None = Query(default=None),
     q: str | None = Query(default=None),
-    _: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    owner_id = _resolve_grade_owner_id(current_user)
     student_rows = _query_active_students(db, classroom_id, q)
     student_ids = [s.id for s, _ in student_rows]
 
     scores_by_student: dict[uuid.UUID, dict[int, int | None]] = {sid: {} for sid in student_ids}
     if student_ids:
         for g in db.scalars(
-            select(StudentGrade).where(StudentGrade.student_id.in_(student_ids))
+            select(StudentGrade).where(
+                _owner_filter(owner_id),
+                StudentGrade.student_id.in_(student_ids),
+            )
         ).all():
             scores_by_student[g.student_id][g.uh_number] = g.score
 
