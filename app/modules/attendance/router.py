@@ -1,0 +1,229 @@
+import calendar
+import uuid
+from datetime import UTC, date, datetime
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.database import get_db
+from app.core.deps import get_current_user
+from app.modules.attendance.models import Attendance
+from app.modules.attendance.schemas import (
+    BatchAttendanceRequest,
+    BatchAttendanceResponse,
+    DailyAttendanceResponse,
+    DailyStudentAttendance,
+    MonthlyAttendanceResponse,
+    MonthlyDateSummary,
+    MonthlyStudentSummary,
+    StatusCounts,
+)
+from app.modules.auth.models import User
+from app.modules.students.models import Classroom, Student
+
+router = APIRouter(prefix="/attendance", tags=["attendance"])
+
+
+def _compute_counts(statuses: list[str | None]) -> StatusCounts:
+    counts = StatusCounts()
+    for st in statuses:
+        if st == "H":
+            counts.H += 1
+        elif st == "S":
+            counts.S += 1
+        elif st == "I":
+            counts.I += 1
+        elif st == "A":
+            counts.A += 1
+        else:
+            counts.unmarked += 1
+    return counts
+
+
+@router.get("/daily", response_model=DailyAttendanceResponse)
+def get_daily_attendance(
+    classroom_id: uuid.UUID = Query(...),
+    attendance_date: date = Query(..., alias="date"),
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    classroom = db.get(Classroom, classroom_id)
+    if not classroom:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Kelas tidak ditemukan.")
+
+    students = list(
+        db.scalars(
+            select(Student)
+            .where(Student.classroom_id == classroom_id, Student.active.is_(True))
+            .order_by(Student.name.asc())
+        ).all()
+    )
+    existing_records = {
+        rec.student_id: rec
+        for rec in db.scalars(
+            select(Attendance).where(
+                Attendance.classroom_id == classroom_id,
+                Attendance.attendance_date == attendance_date,
+            )
+        ).all()
+    }
+
+    items: list[DailyStudentAttendance] = []
+    statuses: list[str | None] = []
+    for student in students:
+        rec = existing_records.get(student.id)
+        st = rec.status if rec else None
+        statuses.append(st)
+        items.append(
+            DailyStudentAttendance(
+                student_id=student.id,
+                student_name=student.name,
+                status=st,  # type: ignore[arg-type]
+                note=rec.note if rec else None,
+                updated_at=rec.updated_at if rec else None,
+            )
+        )
+
+    return DailyAttendanceResponse(
+        classroom_id=classroom.id,
+        classroom_name=classroom.name,
+        attendance_date=attendance_date,
+        is_saved=len(existing_records) > 0,
+        counts=_compute_counts(statuses),
+        students=items,
+    )
+
+
+@router.get("/monthly", response_model=MonthlyAttendanceResponse)
+def get_monthly_attendance(
+    classroom_id: uuid.UUID = Query(...),
+    year: int = Query(..., ge=2020, le=2100),
+    month: int = Query(..., ge=1, le=12),
+    _: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    classroom = db.get(Classroom, classroom_id)
+    if not classroom:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Kelas tidak ditemukan.")
+
+    last_day = calendar.monthrange(year, month)[1]
+    start_date = date(year, month, 1)
+    end_date = date(year, month, last_day)
+
+    students = list(
+        db.scalars(
+            select(Student)
+            .where(Student.classroom_id == classroom_id, Student.active.is_(True))
+            .order_by(Student.name.asc())
+        ).all()
+    )
+    records = list(
+        db.scalars(
+            select(Attendance)
+            .where(
+                Attendance.classroom_id == classroom_id,
+                Attendance.attendance_date >= start_date,
+                Attendance.attendance_date <= end_date,
+            )
+            .order_by(Attendance.attendance_date.asc())
+        ).all()
+    )
+
+    date_map: dict[date, MonthlyDateSummary] = {}
+    student_map: dict[uuid.UUID, MonthlyStudentSummary] = {
+        s.id: MonthlyStudentSummary(student_id=s.id, student_name=s.name, records_by_date={})
+        for s in students
+    }
+
+    for rec in records:
+        ds = date_map.setdefault(rec.attendance_date, MonthlyDateSummary(attendance_date=rec.attendance_date))
+        setattr(ds, rec.status, getattr(ds, rec.status) + 1)
+
+        if rec.student_id in student_map:
+            sm = student_map[rec.student_id]
+            setattr(sm, rec.status, getattr(sm, rec.status) + 1)
+            sm.records_by_date[rec.attendance_date.isoformat()] = rec.status  # type: ignore[assignment]
+
+    return MonthlyAttendanceResponse(
+        classroom_id=classroom.id,
+        classroom_name=classroom.name,
+        year=year,
+        month=month,
+        dates=sorted(date_map.values(), key=lambda d: d.attendance_date),
+        students=list(student_map.values()),
+    )
+
+
+@router.put("/batch", response_model=BatchAttendanceResponse)
+def upsert_batch_attendance(
+    payload: BatchAttendanceRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    classroom = db.get(Classroom, payload.classroom_id)
+    if not classroom:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Kelas tidak ditemukan.")
+
+    valid_student_ids = set(
+        db.scalars(
+            select(Student.id).where(Student.classroom_id == payload.classroom_id, Student.active.is_(True))
+        ).all()
+    )
+
+    existing_map = {
+        rec.student_id: rec
+        for rec in db.scalars(
+            select(Attendance).where(
+                Attendance.classroom_id == payload.classroom_id,
+                Attendance.attendance_date == payload.attendance_date,
+            )
+        ).all()
+    }
+
+    now = datetime.now(UTC)
+    saved_statuses: list[str | None] = []
+
+    try:
+        for item in payload.records:
+            if item.student_id not in valid_student_ids:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Ada siswa yang tidak terdaftar aktif pada kelas ini.",
+                )
+
+            existing = existing_map.get(item.student_id)
+            if existing:
+                existing.status = item.status
+                existing.note = item.note.strip() if item.note else None
+                existing.updated_by = current_user.id
+                existing.updated_at = now
+            else:
+                db.add(
+                    Attendance(
+                        student_id=item.student_id,
+                        classroom_id=payload.classroom_id,
+                        attendance_date=payload.attendance_date,
+                        status=item.status,
+                        note=item.note.strip() if item.note else None,
+                        created_by=current_user.id,
+                        updated_by=current_user.id,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+            saved_statuses.append(item.status)
+
+        db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Gagal menyimpan absensi: {exc}")
+
+    return BatchAttendanceResponse(
+        classroom_id=payload.classroom_id,
+        attendance_date=payload.attendance_date,
+        saved_count=len(payload.records),
+        counts=_compute_counts(saved_statuses),
+    )
