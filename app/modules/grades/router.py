@@ -7,23 +7,31 @@ from sqlalchemy.orm import Session, joinedload
 from app.core.database import get_db
 from app.core.deps import require_roles, resolve_owner_id
 from app.modules.auth.models import User
-from app.modules.grades.models import StudentGrade
+from app.modules.grades.models import StudentGrade, SubjectAssessmentConfig
 from app.modules.grades.schemas import (
     AccumulationResponse,
     AccumulationStudentRow,
+    AssessmentGradesResponse,
+    AssessmentStudentGradeRow,
+    AssessmentType,
+    BatchAssessmentGradeRequest,
+    BatchAssessmentGradeResponse,
     BatchUhGradeRequest,
     BatchUhGradeResponse,
     GradeClassroomOption,
     GradeOptionsResponse,
     GradeSubjectOption,
+    SubjectAssessmentConfigOut,
+    SubjectAssessmentConfigUpsert,
     UhGradesResponse,
-    UhStudentGradeRow,
 )
 from app.modules.students.models import Classroom, Student
 from app.modules.students.schemas import normalize_name
 from app.modules.teaching.models import Subject, TeacherAssignment
 
 router = APIRouter(prefix="/grades", tags=["grades"])
+
+DEFAULT_UH_COUNT = 6
 
 
 def _owner_filter(owner_id: uuid.UUID | None):
@@ -97,6 +105,21 @@ def _resolve_grade_access(
     return subject, allowed_classroom_ids
 
 
+def _get_subject_config(
+    db: Session,
+    subject_id: uuid.UUID,
+    academic_year: str,
+    semester: int,
+) -> SubjectAssessmentConfig | None:
+    return db.scalar(
+        select(SubjectAssessmentConfig).where(
+            SubjectAssessmentConfig.subject_id == subject_id,
+            SubjectAssessmentConfig.academic_year == academic_year,
+            SubjectAssessmentConfig.semester == semester,
+        )
+    )
+
+
 def _query_active_students(
     db: Session,
     classroom_id: uuid.UUID | None,
@@ -117,6 +140,190 @@ def _query_active_students(
     if q and q.strip():
         stmt = stmt.where(Student.name_normalized.like(f"%{normalize_name(q)}%"))
     return db.execute(stmt.order_by(Classroom.name.asc(), Student.name.asc())).all()
+
+
+def _load_assessment_grades(
+    db: Session,
+    current_user: User,
+    subject_id: uuid.UUID,
+    academic_year: str,
+    semester: int,
+    assessment_type: AssessmentType,
+    uh_number: int | None,
+    classroom_id: uuid.UUID | None,
+    q: str | None,
+) -> AssessmentGradesResponse:
+    clean_year = academic_year.strip()
+    subject, allowed_classroom_ids = _resolve_grade_access(
+        db, current_user, subject_id, classroom_id, clean_year
+    )
+    config = _get_subject_config(db, subject_id, clean_year, semester)
+    uh_count = config.uh_count if config else DEFAULT_UH_COUNT
+
+    if assessment_type == "UH":
+        if uh_number is None or uh_number < 1:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Nomor UH tidak valid.")
+        if uh_number > uh_count:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Jumlah Ulangan Harian untuk {subject.name} diatur sebanyak {uh_count}.",
+            )
+
+    owner_id = resolve_owner_id(current_user)
+    student_rows = _query_active_students(db, classroom_id, q, allowed_classroom_ids)
+    student_ids = [s.id for s, _ in student_rows]
+
+    grade_map: dict[uuid.UUID, StudentGrade] = {}
+    if student_ids:
+        stmt = select(StudentGrade).where(
+            _owner_filter(owner_id),
+            StudentGrade.subject_id == subject_id,
+            StudentGrade.academic_year == clean_year,
+            StudentGrade.semester == semester,
+            StudentGrade.assessment_type == assessment_type,
+            StudentGrade.student_id.in_(student_ids),
+        )
+        if assessment_type == "UH":
+            stmt = stmt.where(StudentGrade.uh_number == uh_number)
+        else:
+            stmt = stmt.where(StudentGrade.uh_number.is_(None))
+
+        grade_map = {g.student_id: g for g in db.scalars(stmt).all()}
+
+    items: list[AssessmentStudentGradeRow] = []
+    filled_count = 0
+    for student, cls_name in student_rows:
+        g = grade_map.get(student.id)
+        score = g.score if g else None
+        if score is not None:
+            filled_count += 1
+        items.append(
+            AssessmentStudentGradeRow(
+                student_id=student.id,
+                student_name=student.name,
+                classroom_id=student.classroom_id,
+                classroom_name=cls_name,
+                score=score,
+                updated_at=g.updated_at if g else None,
+            )
+        )
+
+    return AssessmentGradesResponse(
+        subject_id=subject.id,
+        subject_name=subject.name,
+        academic_year=clean_year,
+        semester=semester,
+        assessment_type=assessment_type,
+        uh_number=uh_number if assessment_type == "UH" else None,
+        uh_count=uh_count,
+        filled_count=filled_count,
+        unfilled_count=len(items) - filled_count,
+        students=items,
+    )
+
+
+def _save_assessment_grades(
+    db: Session,
+    current_user: User,
+    payload: BatchAssessmentGradeRequest,
+) -> BatchAssessmentGradeResponse:
+    clean_year = payload.academic_year.strip()
+    subject, allowed_classroom_ids = _resolve_grade_access(
+        db, current_user, payload.subject_id, None, clean_year
+    )
+
+    if payload.assessment_type == "UH":
+        config = _get_subject_config(db, payload.subject_id, clean_year, payload.semester)
+        uh_count = config.uh_count if config else DEFAULT_UH_COUNT
+        if payload.uh_number is None or payload.uh_number > uh_count:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Nomor UH melebihi batas konfigurasi ({uh_count}) untuk {subject.name}.",
+            )
+
+    student_ids = [item.student_id for item in payload.records]
+    active_students = {
+        s.id: s
+        for s in db.scalars(
+            select(Student).where(Student.id.in_(student_ids), Student.active.is_(True))
+        ).all()
+    }
+    if len(active_students) != len(set(student_ids)):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Ada siswa yang tidak ditemukan atau tidak aktif.",
+        )
+
+    if allowed_classroom_ids is not None:
+        unauthorized = [
+            s.name for s in active_students.values() if s.classroom_id not in allowed_classroom_ids
+        ]
+        if unauthorized:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Ada siswa dari kelas yang tidak ditugaskan kepada Anda untuk mata pelajaran ini.",
+            )
+
+    owner_id = resolve_owner_id(current_user)
+    existing_stmt = select(StudentGrade).where(
+        _owner_filter(owner_id),
+        StudentGrade.subject_id == payload.subject_id,
+        StudentGrade.academic_year == clean_year,
+        StudentGrade.semester == payload.semester,
+        StudentGrade.assessment_type == payload.assessment_type,
+        StudentGrade.student_id.in_(student_ids),
+    )
+    if payload.assessment_type == "UH":
+        existing_stmt = existing_stmt.where(StudentGrade.uh_number == payload.uh_number)
+    else:
+        existing_stmt = existing_stmt.where(StudentGrade.uh_number.is_(None))
+
+    existing_map = {g.student_id: g for g in db.scalars(existing_stmt).all()}
+
+    now = datetime.now(UTC)
+    try:
+        for item in payload.records:
+            student = active_students[item.student_id]
+            existing = existing_map.get(item.student_id)
+            if existing:
+                existing.score = item.score
+                existing.classroom_id = student.classroom_id
+                existing.updated_by = current_user.id
+                existing.updated_at = now
+            elif item.score is not None:
+                db.add(
+                    StudentGrade(
+                        owner_id=owner_id,
+                        student_id=item.student_id,
+                        classroom_id=student.classroom_id,
+                        subject_id=payload.subject_id,
+                        academic_year=clean_year,
+                        semester=payload.semester,
+                        assessment_type=payload.assessment_type,
+                        uh_number=payload.uh_number if payload.assessment_type == "UH" else None,
+                        score=item.score,
+                        created_by=current_user.id,
+                        updated_by=current_user.id,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Gagal menyimpan nilai: {exc}",
+        )
+
+    return BatchAssessmentGradeResponse(
+        subject_id=payload.subject_id,
+        academic_year=clean_year,
+        semester=payload.semester,
+        assessment_type=payload.assessment_type,
+        uh_number=payload.uh_number if payload.assessment_type == "UH" else None,
+        saved_count=len(payload.records),
+    )
 
 
 @router.get("/options", response_model=GradeOptionsResponse)
@@ -228,62 +435,148 @@ def get_grade_options(
     )
 
 
-@router.get("/uh", response_model=UhGradesResponse)
-def get_uh_grades(
+@router.get("/config", response_model=SubjectAssessmentConfigOut)
+def get_subject_assessment_config(
     subject_id: uuid.UUID = Query(...),
-    uh_number: int = Query(..., ge=1, le=6),
+    academic_year: str = Query(default="2026/2027", min_length=4, max_length=30),
+    semester: int = Query(default=1, ge=1, le=2),
+    current_user: User = Depends(require_roles("admin", "petugas", "pengguna")),
+    db: Session = Depends(get_db),
+):
+    clean_year = academic_year.strip()
+    subject, _ = _resolve_grade_access(db, current_user, subject_id, None, clean_year)
+    config = _get_subject_config(db, subject_id, clean_year, semester)
+
+    return SubjectAssessmentConfigOut(
+        subject_id=subject.id,
+        subject_name=subject.name,
+        academic_year=clean_year,
+        semester=semester,
+        uh_count=config.uh_count if config else DEFAULT_UH_COUNT,
+        uh_weight=config.uh_weight if config else None,
+        uts_weight=config.uts_weight if config else None,
+        uas_weight=config.uas_weight if config else None,
+        is_configured=config is not None,
+        can_edit=current_user.role in ("admin", "pengguna"),
+        updated_at=config.updated_at if config else None,
+    )
+
+
+@router.put("/config", response_model=SubjectAssessmentConfigOut)
+def upsert_subject_assessment_config(
+    payload: SubjectAssessmentConfigUpsert,
+    current_user: User = Depends(require_roles("admin", "pengguna")),
+    db: Session = Depends(get_db),
+):
+    clean_year = payload.academic_year.strip()
+    subject, _ = _resolve_grade_access(db, current_user, payload.subject_id, None, clean_year)
+    config = _get_subject_config(db, payload.subject_id, clean_year, payload.semester)
+
+    now = datetime.now(UTC)
+    if config:
+        config.uh_count = payload.uh_count
+        config.uh_weight = payload.uh_weight
+        config.uts_weight = payload.uts_weight
+        config.uas_weight = payload.uas_weight
+        config.updated_by = current_user.id
+        config.updated_at = now
+    else:
+        config = SubjectAssessmentConfig(
+            subject_id=payload.subject_id,
+            academic_year=clean_year,
+            semester=payload.semester,
+            uh_count=payload.uh_count,
+            uh_weight=payload.uh_weight,
+            uts_weight=payload.uts_weight,
+            uas_weight=payload.uas_weight,
+            updated_by=current_user.id,
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(config)
+
+    db.commit()
+    db.refresh(config)
+
+    return SubjectAssessmentConfigOut(
+        subject_id=subject.id,
+        subject_name=subject.name,
+        academic_year=clean_year,
+        semester=payload.semester,
+        uh_count=config.uh_count,
+        uh_weight=config.uh_weight,
+        uts_weight=config.uts_weight,
+        uas_weight=config.uas_weight,
+        is_configured=True,
+        can_edit=True,
+        updated_at=config.updated_at,
+    )
+
+
+@router.get("/assessment", response_model=AssessmentGradesResponse)
+def get_assessment_grades(
+    subject_id: uuid.UUID = Query(...),
+    academic_year: str = Query(default="2026/2027", min_length=4, max_length=30),
+    semester: int = Query(default=1, ge=1, le=2),
+    assessment_type: AssessmentType = Query(default="UH"),
+    uh_number: int | None = Query(default=None, ge=1, le=20),
     classroom_id: uuid.UUID | None = Query(default=None),
-    academic_year: str | None = Query(default=None),
     q: str | None = Query(default=None),
     current_user: User = Depends(require_roles("admin", "petugas", "pengguna")),
     db: Session = Depends(get_db),
 ):
-    subject, allowed_classroom_ids = _resolve_grade_access(
-        db, current_user, subject_id, classroom_id, academic_year
-    )
-    owner_id = resolve_owner_id(current_user)
-    student_rows = _query_active_students(db, classroom_id, q, allowed_classroom_ids)
-    student_ids = [s.id for s, _ in student_rows]
-
-    grade_map: dict[uuid.UUID, StudentGrade] = {}
-    if student_ids:
-        grade_map = {
-            g.student_id: g
-            for g in db.scalars(
-                select(StudentGrade).where(
-                    _owner_filter(owner_id),
-                    StudentGrade.subject_id == subject_id,
-                    StudentGrade.uh_number == uh_number,
-                    StudentGrade.student_id.in_(student_ids),
-                )
-            ).all()
-        }
-
-    items: list[UhStudentGradeRow] = []
-    filled_count = 0
-    for student, cls_name in student_rows:
-        g = grade_map.get(student.id)
-        score = g.score if g else None
-        if score is not None:
-            filled_count += 1
-        items.append(
-            UhStudentGradeRow(
-                student_id=student.id,
-                student_name=student.name,
-                classroom_id=student.classroom_id,
-                classroom_name=cls_name,
-                score=score,
-                updated_at=g.updated_at if g else None,
-            )
-        )
-
-    return UhGradesResponse(
-        subject_id=subject.id,
-        subject_name=subject.name,
+    return _load_assessment_grades(
+        db=db,
+        current_user=current_user,
+        subject_id=subject_id,
+        academic_year=academic_year,
+        semester=semester,
+        assessment_type=assessment_type,
         uh_number=uh_number,
-        filled_count=filled_count,
-        unfilled_count=len(items) - filled_count,
-        students=items,
+        classroom_id=classroom_id,
+        q=q,
+    )
+
+
+@router.put("/assessment/batch", response_model=BatchAssessmentGradeResponse)
+def upsert_assessment_grades_batch(
+    payload: BatchAssessmentGradeRequest,
+    current_user: User = Depends(require_roles("admin", "petugas", "pengguna")),
+    db: Session = Depends(get_db),
+):
+    return _save_assessment_grades(db=db, current_user=current_user, payload=payload)
+
+
+# Backward-compatible UH endpoints
+@router.get("/uh", response_model=UhGradesResponse)
+def get_uh_grades(
+    subject_id: uuid.UUID = Query(...),
+    uh_number: int = Query(..., ge=1, le=20),
+    classroom_id: uuid.UUID | None = Query(default=None),
+    academic_year: str = Query(default="2026/2027", min_length=4, max_length=30),
+    semester: int = Query(default=1, ge=1, le=2),
+    q: str | None = Query(default=None),
+    current_user: User = Depends(require_roles("admin", "petugas", "pengguna")),
+    db: Session = Depends(get_db),
+):
+    res = _load_assessment_grades(
+        db=db,
+        current_user=current_user,
+        subject_id=subject_id,
+        academic_year=academic_year,
+        semester=semester,
+        assessment_type="UH",
+        uh_number=uh_number,
+        classroom_id=classroom_id,
+        q=q,
+    )
+    return UhGradesResponse(
+        subject_id=res.subject_id,
+        subject_name=res.subject_name,
+        uh_number=uh_number,
+        filled_count=res.filled_count,
+        unfilled_count=res.unfilled_count,
+        students=res.students,
     )
 
 
@@ -293,81 +586,22 @@ def upsert_uh_grades_batch(
     current_user: User = Depends(require_roles("admin", "petugas", "pengguna")),
     db: Session = Depends(get_db),
 ):
-    _, allowed_classroom_ids = _resolve_grade_access(db, current_user, payload.subject_id)
-
-    student_ids = [item.student_id for item in payload.records]
-    active_students = {
-        s.id: s
-        for s in db.scalars(
-            select(Student).where(Student.id.in_(student_ids), Student.active.is_(True))
-        ).all()
-    }
-    if len(active_students) != len(set(student_ids)):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Ada siswa yang tidak ditemukan atau tidak aktif.",
-        )
-
-    if allowed_classroom_ids is not None:
-        unauthorized = [
-            s.name for s in active_students.values() if s.classroom_id not in allowed_classroom_ids
-        ]
-        if unauthorized:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Ada siswa dari kelas yang tidak ditugaskan kepada Anda untuk mata pelajaran ini.",
-            )
-
-    owner_id = resolve_owner_id(current_user)
-    existing_map = {
-        g.student_id: g
-        for g in db.scalars(
-            select(StudentGrade).where(
-                _owner_filter(owner_id),
-                StudentGrade.subject_id == payload.subject_id,
-                StudentGrade.uh_number == payload.uh_number,
-                StudentGrade.student_id.in_(student_ids),
-            )
-        ).all()
-    }
-
-    now = datetime.now(UTC)
-    try:
-        for item in payload.records:
-            student = active_students[item.student_id]
-            existing = existing_map.get(item.student_id)
-            if existing:
-                existing.score = item.score
-                existing.classroom_id = student.classroom_id
-                existing.updated_by = current_user.id
-                existing.updated_at = now
-            elif item.score is not None:
-                db.add(
-                    StudentGrade(
-                        owner_id=owner_id,
-                        student_id=item.student_id,
-                        classroom_id=student.classroom_id,
-                        subject_id=payload.subject_id,
-                        uh_number=payload.uh_number,
-                        score=item.score,
-                        created_by=current_user.id,
-                        updated_by=current_user.id,
-                        created_at=now,
-                        updated_at=now,
-                    )
-                )
-        db.commit()
-    except Exception as exc:
-        db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Gagal menyimpan nilai: {exc}",
-        )
-
+    res = _save_assessment_grades(
+        db=db,
+        current_user=current_user,
+        payload=BatchAssessmentGradeRequest(
+            subject_id=payload.subject_id,
+            academic_year=payload.academic_year,
+            semester=payload.semester,
+            assessment_type="UH",
+            uh_number=payload.uh_number,
+            records=payload.records,
+        ),
+    )
     return BatchUhGradeResponse(
-        subject_id=payload.subject_id,
+        subject_id=res.subject_id,
         uh_number=payload.uh_number,
-        saved_count=len(payload.records),
+        saved_count=res.saved_count,
     )
 
 
@@ -375,35 +609,69 @@ def upsert_uh_grades_batch(
 def get_grades_accumulation(
     subject_id: uuid.UUID = Query(...),
     classroom_id: uuid.UUID | None = Query(default=None),
-    academic_year: str | None = Query(default=None),
+    academic_year: str = Query(default="2026/2027", min_length=4, max_length=30),
+    semester: int = Query(default=1, ge=1, le=2),
     q: str | None = Query(default=None),
     current_user: User = Depends(require_roles("admin", "petugas", "pengguna")),
     db: Session = Depends(get_db),
 ):
+    clean_year = academic_year.strip()
     subject, allowed_classroom_ids = _resolve_grade_access(
-        db, current_user, subject_id, classroom_id, academic_year
+        db, current_user, subject_id, classroom_id, clean_year
     )
+    config = _get_subject_config(db, subject_id, clean_year, semester)
+    uh_count = config.uh_count if config else DEFAULT_UH_COUNT
+    uh_weight = config.uh_weight if config else None
+    uts_weight = config.uts_weight if config else None
+    uas_weight = config.uas_weight if config else None
+
     owner_id = resolve_owner_id(current_user)
     student_rows = _query_active_students(db, classroom_id, q, allowed_classroom_ids)
     student_ids = [s.id for s, _ in student_rows]
 
-    scores_by_student: dict[uuid.UUID, dict[int, int | None]] = {sid: {} for sid in student_ids}
+    uh_by_student: dict[uuid.UUID, dict[int, int | None]] = {sid: {} for sid in student_ids}
+    uts_by_student: dict[uuid.UUID, int | None] = {}
+    uas_by_student: dict[uuid.UUID, int | None] = {}
+
     if student_ids:
         for g in db.scalars(
             select(StudentGrade).where(
                 _owner_filter(owner_id),
                 StudentGrade.subject_id == subject_id,
+                StudentGrade.academic_year == clean_year,
+                StudentGrade.semester == semester,
                 StudentGrade.student_id.in_(student_ids),
             )
         ).all():
-            scores_by_student[g.student_id][g.uh_number] = g.score
+            if g.assessment_type == "UH" and g.uh_number is not None:
+                uh_by_student[g.student_id][g.uh_number] = g.score
+            elif g.assessment_type == "UTS":
+                uts_by_student[g.student_id] = g.score
+            elif g.assessment_type == "UAS":
+                uas_by_student[g.student_id] = g.score
 
     rows: list[AccumulationStudentRow] = []
     for student, cls_name in student_rows:
-        smap = scores_by_student[student.id]
-        filled_scores = [smap[i] for i in range(1, 7) if smap.get(i) is not None]
-        filled_count = len(filled_scores)
-        avg = round(sum(filled_scores) / filled_count, 1) if filled_count > 0 else None
+        smap = uh_by_student[student.id]
+        uh_scores = {str(i): smap.get(i) for i in range(1, uh_count + 1)}
+        filled_scores = [smap[i] for i in range(1, uh_count + 1) if smap.get(i) is not None]
+        uh_filled_count = len(filled_scores)
+        uh_avg = round(sum(filled_scores) / uh_filled_count, 1) if uh_filled_count > 0 else None
+
+        uts_score = uts_by_student.get(student.id)
+        uas_score = uas_by_student.get(student.id)
+
+        final_score: float | None = None
+        if uh_weight is not None and uts_weight is not None and uas_weight is not None:
+            has_uh = uh_weight == 0 or uh_avg is not None
+            has_uts = uts_weight == 0 or uts_score is not None
+            has_uas = uas_weight == 0 or uas_score is not None
+            if has_uh and has_uts and has_uas:
+                final_score = round(
+                    ((uh_avg or 0.0) * uh_weight + (uts_score or 0) * uts_weight + (uas_score or 0) * uas_weight)
+                    / 100.0,
+                    1,
+                )
 
         rows.append(
             AccumulationStudentRow(
@@ -411,19 +679,23 @@ def get_grades_accumulation(
                 student_name=student.name,
                 classroom_id=student.classroom_id,
                 classroom_name=cls_name,
-                uh1=smap.get(1),
-                uh2=smap.get(2),
-                uh3=smap.get(3),
-                uh4=smap.get(4),
-                uh5=smap.get(5),
-                uh6=smap.get(6),
-                filled_count=filled_count,
-                average=avg,
+                uh_scores=uh_scores,
+                uh_filled_count=uh_filled_count,
+                uh_average=uh_avg,
+                uts_score=uts_score,
+                uas_score=uas_score,
+                final_score=final_score,
             )
         )
 
     return AccumulationResponse(
         subject_id=subject.id,
         subject_name=subject.name,
+        academic_year=clean_year,
+        semester=semester,
+        uh_count=uh_count,
+        uh_weight=uh_weight,
+        uts_weight=uts_weight,
+        uas_weight=uas_weight,
         rows=rows,
     )

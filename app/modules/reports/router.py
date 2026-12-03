@@ -11,6 +11,10 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.deps import require_roles, resolve_owner_id
 from app.modules.attendance.models import Attendance
+from app.modules.attendance.router import (
+    _ensure_attendance_classroom_access,
+    _get_teacher_assigned_classrooms,
+)
 from app.modules.auth.models import User
 from app.modules.reports.schemas import (
     AttendanceBand,
@@ -52,7 +56,7 @@ def _band_for_pct(pct: float | None) -> AttendanceBand:
 
 def _build_recap(
     db: Session,
-    owner_id: uuid.UUID | None,
+    current_user: User,
     period: RecapPeriod,
     year: int,
     month: int,
@@ -60,13 +64,34 @@ def _build_recap(
     status_filter: str | None,
     q: str | None,
 ) -> RecapResponse:
+    owner_id = resolve_owner_id(current_user)
     start_date, end_date, label = _resolve_date_range(period, year, month)
+
+    allowed_classroom_ids: set[uuid.UUID] | None = None
+    if current_user.role == "pengguna":
+        if classroom_id is not None:
+            _ensure_attendance_classroom_access(db, current_user, classroom_id)
+            allowed_classroom_ids = {classroom_id}
+        else:
+            _, assigned = _get_teacher_assigned_classrooms(db, current_user.id)
+            allowed_classroom_ids = {c.id for c in assigned}
 
     student_stmt = (
         select(Student, Classroom.name)
         .join(Classroom, Student.classroom_id == Classroom.id)
         .where(Student.active.is_(True))
     )
+    if allowed_classroom_ids is not None:
+        if not allowed_classroom_ids:
+            return RecapResponse(
+                period=period,
+                period_label=label,
+                start_date=start_date,
+                end_date=end_date,
+                totals=RecapSummaryTotals(),
+                rows=[],
+            )
+        student_stmt = student_stmt.where(Student.classroom_id.in_(allowed_classroom_ids))
     if classroom_id is not None:
         student_stmt = student_stmt.where(Student.classroom_id == classroom_id)
     if q and q.strip():
@@ -149,7 +174,7 @@ def get_recap(
     current_user: User = Depends(require_roles("admin", "petugas", "pengguna")),
     db: Session = Depends(get_db),
 ):
-    return _build_recap(db, resolve_owner_id(current_user), period, year, month, classroom_id, status_filter, q)
+    return _build_recap(db, current_user, period, year, month, classroom_id, status_filter, q)
 
 
 @router.get("/export.csv")
@@ -163,7 +188,7 @@ def export_recap_csv(
     current_user: User = Depends(require_roles("admin", "petugas", "pengguna")),
     db: Session = Depends(get_db),
 ):
-    recap = _build_recap(db, resolve_owner_id(current_user), period, year, month, classroom_id, status_filter, q)
+    recap = _build_recap(db, current_user, period, year, month, classroom_id, status_filter, q)
 
     buf = io.StringIO()
     # UTF-8 BOM for clean Excel compatibility

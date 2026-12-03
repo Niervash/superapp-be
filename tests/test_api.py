@@ -31,9 +31,10 @@ def client(db_engine):
     with db_engine.begin() as conn:
         conn.execute(
             text(
-                "TRUNCATE TABLE teacher_assignment_subjects, teacher_assignment_classrooms, "
-                "teacher_assignments, subjects, student_grades, import_runs, attendances, "
-                "students, classrooms, education_levels, users RESTART IDENTITY CASCADE"
+                "TRUNCATE TABLE subject_assessment_configs, teacher_assignment_subjects, "
+                "teacher_assignment_classrooms, teacher_assignments, subjects, student_grades, "
+                "import_runs, attendances, students, classrooms, education_levels, users "
+                "RESTART IDENTITY CASCADE"
             )
         )
 
@@ -259,13 +260,13 @@ def test_grades_uh_and_accumulation(client: TestClient):
         headers=petugas_headers,
     ).json()
     acc_by_id = {r["student_id"]: r for r in acc["rows"]}
-    assert acc_by_id[s1["id"]]["uh1"] == 0
-    assert acc_by_id[s1["id"]]["uh2"] == 90
-    assert acc_by_id[s1["id"]]["uh3"] is None
-    assert acc_by_id[s1["id"]]["filled_count"] == 2
-    assert acc_by_id[s1["id"]]["average"] == 45.0
-    assert acc_by_id[s2["id"]]["filled_count"] == 0
-    assert acc_by_id[s2["id"]]["average"] is None
+    assert acc_by_id[s1["id"]]["uh_scores"]["1"] == 0
+    assert acc_by_id[s1["id"]]["uh_scores"]["2"] == 90
+    assert acc_by_id[s1["id"]]["uh_scores"]["3"] is None
+    assert acc_by_id[s1["id"]]["uh_filled_count"] == 2
+    assert acc_by_id[s1["id"]]["uh_average"] == 45.0
+    assert acc_by_id[s2["id"]]["uh_filled_count"] == 0
+    assert acc_by_id[s2["id"]]["uh_average"] is None
 
 
 def test_pengguna_role_shares_students_but_isolates_grades(client: TestClient):
@@ -362,10 +363,10 @@ def test_pengguna_role_shares_students_but_isolates_grades(client: TestClient):
     u2_acc = client.get(
         f"/api/grades/accumulation?subject_id={subj['id']}&classroom_id={cls_id}", headers=u2_headers
     ).json()
-    assert u1_acc["rows"][0]["uh1"] == 85
-    assert u1_acc["rows"][0]["average"] == 85.0
-    assert u2_acc["rows"][0]["uh1"] == 60
-    assert u2_acc["rows"][0]["average"] == 60.0
+    assert u1_acc["rows"][0]["uh_scores"]["1"] == 85
+    assert u1_acc["rows"][0]["uh_average"] == 85.0
+    assert u2_acc["rows"][0]["uh_scores"]["1"] == 60
+    assert u2_acc["rows"][0]["uh_average"] == 60.0
 
     # Each 'pengguna' also has isolated attendance & reports for the same shared student
     assert client.put(
@@ -639,11 +640,11 @@ def test_grades_separated_by_subject_and_teacher_assignment(client: TestClient):
     acc_mtk = client.get(f"/api/grades/accumulation?subject_id={mtk['id']}", headers=guru_headers).json()
     acc_ipa = client.get(f"/api/grades/accumulation?subject_id={ipa['id']}", headers=guru_headers).json()
     assert len(acc_mtk["rows"]) == 1
-    assert acc_mtk["rows"][0]["uh1"] == 80
-    assert acc_mtk["rows"][0]["average"] == 80.0
+    assert acc_mtk["rows"][0]["uh_scores"]["1"] == 80
+    assert acc_mtk["rows"][0]["uh_average"] == 80.0
     assert len(acc_ipa["rows"]) == 1
-    assert acc_ipa["rows"][0]["uh1"] == 95
-    assert acc_ipa["rows"][0]["average"] == 95.0
+    assert acc_ipa["rows"][0]["uh_scores"]["1"] == 95
+    assert acc_ipa["rows"][0]["uh_average"] == 95.0
 
     # Guru is blocked (403) from unassigned subject or unassigned classroom
     assert client.get(f"/api/grades/uh?subject_id={bind['id']}&uh_number=1", headers=guru_headers).status_code == 403
@@ -660,5 +661,291 @@ def test_grades_separated_by_subject_and_teacher_assignment(client: TestClient):
     adm_opts = client.get("/api/grades/options", headers=admin_headers).json()
     assert {s["id"] for s in adm_opts["subjects"]} >= {mtk["id"], ipa["id"], bind["id"]}
     assert {c["id"] for c in adm_opts["classrooms"]} >= {cls_1["id"], cls_2["id"]}
+
+
+def test_attendance_and_reports_restricted_by_teacher_assignment(client: TestClient):
+    admin_headers = _login(client, "admin", "admin123")
+    petugas_headers = _login(client, "petugas", "petugas123")
+
+    sd = client.post(
+        "/api/teaching/levels",
+        json={"code": "SD", "name": "Sekolah Dasar", "min_grade": 1, "max_grade": 6},
+        headers=admin_headers,
+    ).json()
+    subj = client.post("/api/teaching/subjects", json={"code": "MAT", "name": "Matematika"}, headers=admin_headers).json()
+
+    cls_assigned = client.post(
+        "/api/classrooms",
+        json={"name": "2A Assigned", "education_level_id": sd["id"], "grade_level": 2, "academic_year": "2026/2027"},
+        headers=admin_headers,
+    ).json()
+    cls_other = client.post(
+        "/api/classrooms",
+        json={"name": "2B Unassigned", "education_level_id": sd["id"], "grade_level": 2, "academic_year": "2026/2027"},
+        headers=admin_headers,
+    ).json()
+
+    s_assigned = client.post(
+        "/api/students",
+        json={"name": "Siswa Terassign", "classroom_id": cls_assigned["id"]},
+        headers=admin_headers,
+    ).json()
+    s_other = client.post(
+        "/api/students",
+        json={"name": "Siswa Lain", "classroom_id": cls_other["id"]},
+        headers=admin_headers,
+    ).json()
+
+    guru = client.post(
+        "/api/auth/users",
+        json={"name": "Guru Absen", "username": "guru_absen", "password": "password123", "role": "pengguna"},
+        headers=admin_headers,
+    ).json()
+    guru_headers = _login(client, "guru_absen", "password123")
+
+    # Before assignment: guru sees empty classroom list in attendance options and empty report
+    opts_before = client.get("/api/attendance/options", headers=guru_headers).json()
+    assert opts_before["has_assignment"] is False
+    assert opts_before["classrooms"] == []
+    assert client.get("/api/reports/recap", headers=guru_headers).json()["rows"] == []
+
+    # Assign guru to cls_assigned only
+    assert client.post(
+        "/api/teaching/assignments",
+        json={
+            "teacher_id": guru["id"],
+            "education_level_id": sd["id"],
+            "academic_year": "2026/2027",
+            "classroom_ids": [cls_assigned["id"]],
+            "subject_ids": [subj["id"]],
+        },
+        headers=admin_headers,
+    ).status_code == 201
+
+    opts_after = client.get("/api/attendance/options", headers=guru_headers).json()
+    assert opts_after["has_assignment"] is True
+    assert [c["id"] for c in opts_after["classrooms"]] == [cls_assigned["id"]]
+
+    # Guru can manage attendance for assigned classroom
+    assert client.put(
+        "/api/attendance/batch",
+        json={
+            "classroom_id": cls_assigned["id"],
+            "attendance_date": "2026-07-15",
+            "records": [{"student_id": s_assigned["id"], "status": "H"}],
+        },
+        headers=guru_headers,
+    ).status_code == 200
+    assert client.get(
+        f"/api/attendance/daily?classroom_id={cls_assigned['id']}&date=2026-07-15",
+        headers=guru_headers,
+    ).status_code == 200
+    assert client.get(
+        f"/api/attendance/monthly?classroom_id={cls_assigned['id']}&year=2026&month=7",
+        headers=guru_headers,
+    ).status_code == 200
+
+    # Guru is blocked (403) from unassigned classroom in attendance & reports
+    assert client.get(
+        f"/api/attendance/daily?classroom_id={cls_other['id']}&date=2026-07-15",
+        headers=guru_headers,
+    ).status_code == 403
+    assert client.get(
+        f"/api/attendance/monthly?classroom_id={cls_other['id']}&year=2026&month=7",
+        headers=guru_headers,
+    ).status_code == 403
+    assert client.put(
+        "/api/attendance/batch",
+        json={
+            "classroom_id": cls_other["id"],
+            "attendance_date": "2026-07-15",
+            "records": [{"student_id": s_other["id"], "status": "H"}],
+        },
+        headers=guru_headers,
+    ).status_code == 403
+    assert client.get(
+        f"/api/reports/recap?classroom_id={cls_other['id']}",
+        headers=guru_headers,
+    ).status_code == 403
+    assert client.get(
+        f"/api/reports/export.csv?classroom_id={cls_other['id']}",
+        headers=guru_headers,
+    ).status_code == 403
+
+    # Unfiltered report for guru only includes assigned classroom students
+    recap_guru = client.get("/api/reports/recap", headers=guru_headers).json()
+    assert [r["student_id"] for r in recap_guru["rows"]] == [s_assigned["id"]]
+
+    # Admin and Petugas still see all classrooms
+    adm_opts = client.get("/api/attendance/options", headers=admin_headers).json()
+    pet_opts = client.get("/api/attendance/options", headers=petugas_headers).json()
+    assert {c["id"] for c in adm_opts["classrooms"]} >= {cls_assigned["id"], cls_other["id"]}
+    assert {c["id"] for c in pet_opts["classrooms"]} >= {cls_assigned["id"], cls_other["id"]}
+
+
+def test_subject_assessment_config_semester_uts_uas_and_preserve_old_grades(client: TestClient):
+    admin_headers = _login(client, "admin", "admin123")
+    petugas_headers = _login(client, "petugas", "petugas123")
+
+    sd = client.post(
+        "/api/teaching/levels",
+        json={"code": "SD", "name": "Sekolah Dasar", "min_grade": 1, "max_grade": 6},
+        headers=admin_headers,
+    ).json()
+    mtk = client.post("/api/teaching/subjects", json={"code": "MTK", "name": "Matematika"}, headers=admin_headers).json()
+    cls_1 = client.post(
+        "/api/classrooms",
+        json={"name": "3A", "education_level_id": sd["id"], "grade_level": 3, "academic_year": "2026/2027"},
+        headers=admin_headers,
+    ).json()
+    student = client.post(
+        "/api/students",
+        json={"name": "Budi Santoso", "classroom_id": cls_1["id"]},
+        headers=admin_headers,
+    ).json()
+
+    guru = client.post(
+        "/api/auth/users",
+        json={"name": "Guru Nilai", "username": "guru_nilai", "password": "password123", "role": "pengguna"},
+        headers=admin_headers,
+    ).json()
+    assert client.post(
+        "/api/teaching/assignments",
+        json={
+            "teacher_id": guru["id"],
+            "education_level_id": sd["id"],
+            "academic_year": "2026/2027",
+            "classroom_ids": [cls_1["id"]],
+            "subject_ids": [mtk["id"]],
+        },
+        headers=admin_headers,
+    ).status_code == 201
+    guru_headers = _login(client, "guru_nilai", "password123")
+
+    # Petugas cannot edit assessment config (403); assigned guru & admin can
+    assert client.put(
+        "/api/grades/config",
+        json={"subject_id": mtk["id"], "academic_year": "2026/2027", "semester": 1, "uh_count": 4},
+        headers=petugas_headers,
+    ).status_code == 403
+
+    cfg_res = client.put(
+        "/api/grades/config",
+        json={
+            "subject_id": mtk["id"],
+            "academic_year": "2026/2027",
+            "semester": 1,
+            "uh_count": 4,
+            "uh_weight": 40,
+            "uts_weight": 30,
+            "uas_weight": 30,
+        },
+        headers=guru_headers,
+    )
+    assert cfg_res.status_code == 200
+    assert cfg_res.json()["uh_count"] == 4
+
+    # Fill UH 1..4, UTS, UAS for Semester 1
+    for uh_num, score in [(1, 80), (2, 90), (3, 70), (4, 100)]:
+        assert client.put(
+            "/api/grades/assessment/batch",
+            json={
+                "subject_id": mtk["id"],
+                "academic_year": "2026/2027",
+                "semester": 1,
+                "assessment_type": "UH",
+                "uh_number": uh_num,
+                "records": [{"student_id": student["id"], "score": score}],
+            },
+            headers=guru_headers,
+        ).status_code == 200
+
+    assert client.put(
+        "/api/grades/assessment/batch",
+        json={
+            "subject_id": mtk["id"],
+            "academic_year": "2026/2027",
+            "semester": 1,
+            "assessment_type": "UTS",
+            "records": [{"student_id": student["id"], "score": 85}],
+        },
+        headers=guru_headers,
+    ).status_code == 200
+    assert client.put(
+        "/api/grades/assessment/batch",
+        json={
+            "subject_id": mtk["id"],
+            "academic_year": "2026/2027",
+            "semester": 1,
+            "assessment_type": "UAS",
+            "records": [{"student_id": student["id"], "score": 90}],
+        },
+        headers=guru_headers,
+    ).status_code == 200
+
+    # UH avg = (80+90+70+100)/4 = 85.0; final = 85*0.4 + 85*0.3 + 90*0.3 = 34 + 25.5 + 27 = 86.5
+    acc1 = client.get(
+        f"/api/grades/accumulation?subject_id={mtk['id']}&academic_year=2026/2027&semester=1",
+        headers=guru_headers,
+    ).json()
+    assert acc1["uh_count"] == 4
+    row1 = acc1["rows"][0]
+    assert row1["uh_average"] == 85.0
+    assert row1["uts_score"] == 85
+    assert row1["uas_score"] == 90
+    assert row1["final_score"] == 86.5
+
+    # Semester 2 is independent (empty)
+    acc2 = client.get(
+        f"/api/grades/accumulation?subject_id={mtk['id']}&academic_year=2026/2027&semester=2",
+        headers=guru_headers,
+    ).json()
+    assert acc2["rows"][0]["uh_filled_count"] == 0
+    assert acc2["rows"][0]["uts_score"] is None
+    assert acc2["rows"][0]["uas_score"] is None
+
+    # Reduce uh_count from 4 to 2 -> must NOT delete UH 3 & UH 4 scores in DB
+    assert client.put(
+        "/api/grades/config",
+        json={
+            "subject_id": mtk["id"],
+            "academic_year": "2026/2027",
+            "semester": 1,
+            "uh_count": 2,
+            "uh_weight": 40,
+            "uts_weight": 30,
+            "uas_weight": 30,
+        },
+        headers=admin_headers,
+    ).status_code == 200
+
+    acc1_reduced = client.get(
+        f"/api/grades/accumulation?subject_id={mtk['id']}&academic_year=2026/2027&semester=1",
+        headers=guru_headers,
+    ).json()
+    assert acc1_reduced["uh_count"] == 2
+    assert list(acc1_reduced["rows"][0]["uh_scores"].keys()) == ["1", "2"]
+
+    # Increase back to 4 -> UH 3 & UH 4 scores are still preserved!
+    assert client.put(
+        "/api/grades/config",
+        json={
+            "subject_id": mtk["id"],
+            "academic_year": "2026/2027",
+            "semester": 1,
+            "uh_count": 4,
+            "uh_weight": 40,
+            "uts_weight": 30,
+            "uas_weight": 30,
+        },
+        headers=admin_headers,
+    ).status_code == 200
+    acc1_restored = client.get(
+        f"/api/grades/accumulation?subject_id={mtk['id']}&academic_year=2026/2027&semester=1",
+        headers=guru_headers,
+    ).json()
+    assert acc1_restored["rows"][0]["uh_scores"]["3"] == 70
+    assert acc1_restored["rows"][0]["uh_scores"]["4"] == 100
+
 
 

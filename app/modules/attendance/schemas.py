@@ -6,6 +6,21 @@ from pydantic import BaseModel, Field
 AttendanceStatus = Literal["H", "S", "I", "A"]
 
 
+class AttendanceClassroomOption(BaseModel):
+    id: uuid.UUID
+    name: str
+    grade_level: int | None = None
+    academic_year: str
+    education_level_code: str | None = None
+    student_count: int
+
+
+class AttendanceOptionsResponse(BaseModel):
+    role: str
+    has_assignment: bool
+    classrooms: list[AttendanceClassroomOption]
+
+
 class DailyStudentAttendance(BaseModel):
     student_id: uuid.UUID
     student_name: str
