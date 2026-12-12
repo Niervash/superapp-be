@@ -227,6 +227,11 @@ def _load_assessment_grades(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Jumlah Ulangan Harian untuk {subject.name} diatur sebanyak {uh_count}.",
             )
+    elif assessment_type == "UAS_PRACTICE" and not (config and config.uas_practice_enabled):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"UAS Praktik belum diaktifkan untuk {subject.name}.",
+        )
 
     owner_id = resolve_owner_id(current_user)
     student_rows = _query_active_students(db, classroom_id, q, allowed_classroom_ids)
@@ -298,6 +303,13 @@ def _save_assessment_grades(
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Nomor UH melebihi batas konfigurasi ({uh_count}) untuk {subject.name}.",
+            )
+    elif payload.assessment_type == "UAS_PRACTICE":
+        config = _get_subject_config(db, payload.subject_id, clean_year, payload.semester)
+        if not (config and config.uas_practice_enabled):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"UAS Praktik belum diaktifkan untuk {subject.name}.",
             )
 
     student_ids = [item.student_id for item in payload.records]
@@ -493,6 +505,7 @@ def get_subject_assessment_config(
         semester=semester,
         uh_count=config.uh_count if config else DEFAULT_UH_COUNT,
         unit_count=config.unit_count if config else DEFAULT_UNIT_COUNT,
+        uas_practice_enabled=config.uas_practice_enabled if config else False,
         uh_weight=config.uh_weight if config else None,
         formative_weight=config.formative_weight if config else None,
         uts_weight=config.uts_weight if config else None,
@@ -518,6 +531,7 @@ def upsert_subject_assessment_config(
     if config:
         config.uh_count = payload.uh_count
         config.unit_count = payload.unit_count
+        config.uas_practice_enabled = payload.uas_practice_enabled
         config.uh_weight = payload.uh_weight
         config.formative_weight = payload.formative_weight
         config.uts_weight = payload.uts_weight
@@ -532,6 +546,7 @@ def upsert_subject_assessment_config(
             semester=payload.semester,
             uh_count=payload.uh_count,
             unit_count=payload.unit_count,
+            uas_practice_enabled=payload.uas_practice_enabled,
             uh_weight=payload.uh_weight,
             formative_weight=payload.formative_weight,
             uts_weight=payload.uts_weight,
@@ -553,6 +568,7 @@ def upsert_subject_assessment_config(
         semester=payload.semester,
         uh_count=config.uh_count,
         unit_count=config.unit_count,
+        uas_practice_enabled=config.uas_practice_enabled,
         uh_weight=config.uh_weight,
         formative_weight=config.formative_weight,
         uts_weight=config.uts_weight,
@@ -968,6 +984,7 @@ def get_grades_accumulation(
     config = _get_subject_config(db, subject_id, clean_year, semester)
     uh_count = config.uh_count if config else DEFAULT_UH_COUNT
     unit_count = config.unit_count if config else DEFAULT_UNIT_COUNT
+    uas_practice_enabled = config.uas_practice_enabled if config else False
     uh_weight = config.uh_weight if config else None
     formative_weight = config.formative_weight if config else None
     uts_weight = config.uts_weight if config else None
@@ -982,7 +999,8 @@ def get_grades_accumulation(
 
     uh_by_student: dict[uuid.UUID, dict[int, int | None]] = {sid: {} for sid in student_ids}
     uts_by_student: dict[uuid.UUID, int | None] = {}
-    uas_by_student: dict[uuid.UUID, int | None] = {}
+    uas_written_by_student: dict[uuid.UUID, int | None] = {}
+    uas_practice_by_student: dict[uuid.UUID, int | None] = {}
     punctuality_by_student: dict[uuid.UUID, int | None] = {}
     formative_by_student: dict[uuid.UUID, dict[int, dict[int, int | None]]] = {
         sid: {} for sid in student_ids
@@ -1003,7 +1021,9 @@ def get_grades_accumulation(
             elif g.assessment_type == "UTS":
                 uts_by_student[g.student_id] = g.score
             elif g.assessment_type == "UAS":
-                uas_by_student[g.student_id] = g.score
+                uas_written_by_student[g.student_id] = g.score
+            elif g.assessment_type == "UAS_PRACTICE":
+                uas_practice_by_student[g.student_id] = g.score
             elif g.assessment_type == "PUNCTUALITY":
                 punctuality_by_student[g.student_id] = g.score
 
@@ -1054,7 +1074,16 @@ def get_grades_accumulation(
         )
 
         uts_score = uts_by_student.get(student.id)
-        uas_score = uas_by_student.get(student.id)
+        uas_written_score = uas_written_by_student.get(student.id)
+        if uas_practice_enabled:
+            uas_practice_score = uas_practice_by_student.get(student.id)
+            if uas_written_score is not None and uas_practice_score is not None:
+                uas_score: float | None = round((uas_written_score + uas_practice_score) / 2.0, 1)
+            else:
+                uas_score = None
+        else:
+            uas_practice_score = None
+            uas_score = float(uas_written_score) if uas_written_score is not None else None
         punctuality_score = punctuality_by_student.get(student.id)
 
         final_score: float | None = None
@@ -1070,7 +1099,7 @@ def get_grades_accumulation(
                         (uh_avg or 0.0) * (uh_weight or 0)
                         + (formative_avg or 0.0) * (formative_weight or 0)
                         + (uts_score or 0) * (uts_weight or 0)
-                        + (uas_score or 0) * (uas_weight or 0)
+                        + (uas_score or 0.0) * (uas_weight or 0)
                         + (punctuality_score or 0) * (punctuality_weight or 0)
                     )
                     / 100.0,
@@ -1089,6 +1118,8 @@ def get_grades_accumulation(
                 unit_averages=unit_averages,
                 formative_average=formative_avg,
                 uts_score=uts_score,
+                uas_written_score=uas_written_score,
+                uas_practice_score=uas_practice_score,
                 uas_score=uas_score,
                 punctuality_score=punctuality_score,
                 final_score=final_score,
@@ -1102,6 +1133,7 @@ def get_grades_accumulation(
         semester=semester,
         uh_count=uh_count,
         unit_count=unit_count,
+        uas_practice_enabled=uas_practice_enabled,
         uh_weight=uh_weight,
         formative_weight=formative_weight,
         uts_weight=uts_weight,

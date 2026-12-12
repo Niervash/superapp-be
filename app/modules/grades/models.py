@@ -1,6 +1,6 @@
 import uuid
 from datetime import UTC, datetime
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Integer, String, UniqueConstraint, text
+from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Index, Integer, String, UniqueConstraint, text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -36,6 +36,7 @@ class SubjectAssessmentConfig(Base):
     semester: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     uh_count: Mapped[int] = mapped_column(Integer, nullable=False, default=6)
     unit_count: Mapped[int] = mapped_column(Integer, nullable=False, default=4)
+    uas_practice_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     uh_weight: Mapped[int | None] = mapped_column(Integer, nullable=True)
     formative_weight: Mapped[int | None] = mapped_column(Integer, nullable=True)
     uts_weight: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -204,7 +205,8 @@ class StudentGrade(Base):
             "assessment_type",
             unique=True,
             postgresql_where=text(
-                "owner_id IS NULL AND subject_id IS NOT NULL AND assessment_type IN ('UTS', 'UAS', 'PUNCTUALITY')"
+                "owner_id IS NULL AND subject_id IS NOT NULL "
+                "AND assessment_type IN ('UTS', 'UAS', 'UAS_PRACTICE', 'PUNCTUALITY')"
             ),
         ),
         Index(
@@ -217,7 +219,8 @@ class StudentGrade(Base):
             "assessment_type",
             unique=True,
             postgresql_where=text(
-                "owner_id IS NOT NULL AND subject_id IS NOT NULL AND assessment_type IN ('UTS', 'UAS', 'PUNCTUALITY')"
+                "owner_id IS NOT NULL AND subject_id IS NOT NULL "
+                "AND assessment_type IN ('UTS', 'UAS', 'UAS_PRACTICE', 'PUNCTUALITY')"
             ),
         ),
         Index(
@@ -241,12 +244,12 @@ class StudentGrade(Base):
         ),
         CheckConstraint("semester IN (1, 2)", name="ck_grade_semester"),
         CheckConstraint(
-            "assessment_type IN ('UH', 'UTS', 'UAS', 'PUNCTUALITY')",
+            "assessment_type IN ('UH', 'UTS', 'UAS', 'UAS_PRACTICE', 'PUNCTUALITY')",
             name="ck_grade_assessment_type",
         ),
         CheckConstraint(
             "(assessment_type = 'UH' AND uh_number IS NOT NULL AND uh_number >= 1 AND uh_number <= 20) OR "
-            "(assessment_type IN ('UTS', 'UAS', 'PUNCTUALITY') AND uh_number IS NULL)",
+            "(assessment_type IN ('UTS', 'UAS', 'UAS_PRACTICE', 'PUNCTUALITY') AND uh_number IS NULL)",
             name="ck_grade_uh_or_exam",
         ),
         CheckConstraint("score IS NULL OR (score >= 0 AND score <= 100)", name="ck_grade_score_range"),
@@ -267,7 +270,7 @@ class StudentGrade(Base):
     )
     academic_year: Mapped[str] = mapped_column(String(30), index=True, nullable=False, default="2026/2027")
     semester: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
-    assessment_type: Mapped[str] = mapped_column(String(10), nullable=False, default="UH")
+    assessment_type: Mapped[str] = mapped_column(String(20), nullable=False, default="UH")
     uh_number: Mapped[int | None] = mapped_column(Integer, nullable=True)  # 1..20 for UH, NULL for UTS/UAS
     score: Mapped[int | None] = mapped_column(Integer, nullable=True)  # 0..100 or NULL if unfilled
     created_by: Mapped[uuid.UUID] = mapped_column(

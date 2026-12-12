@@ -3,7 +3,7 @@ from datetime import datetime
 from typing import Literal
 from pydantic import BaseModel, Field, model_validator
 
-AssessmentType = Literal["UH", "UTS", "UAS", "PUNCTUALITY"]
+AssessmentType = Literal["UH", "UTS", "UAS", "UAS_PRACTICE", "PUNCTUALITY"]
 
 
 class GradeSubjectOption(BaseModel):
@@ -37,6 +37,7 @@ class SubjectAssessmentConfigOut(BaseModel):
     semester: int
     uh_count: int
     unit_count: int
+    uas_practice_enabled: bool = False
     uh_weight: int | None = None
     formative_weight: int | None = None
     uts_weight: int | None = None
@@ -53,6 +54,7 @@ class SubjectAssessmentConfigUpsert(BaseModel):
     semester: int = Field(default=1, ge=1, le=2)
     uh_count: int = Field(ge=1, le=20)
     unit_count: int = Field(default=4, ge=1, le=20)
+    uas_practice_enabled: bool = False
     uh_weight: int | None = Field(default=None, ge=0, le=100)
     formative_weight: int | None = Field(default=None, ge=0, le=100)
     uts_weight: int | None = Field(default=None, ge=0, le=100)
@@ -244,7 +246,9 @@ class AccumulationStudentRow(BaseModel):
     unit_averages: dict[str, float | None] = Field(default_factory=dict)
     formative_average: float | None = None
     uts_score: int | None = None
-    uas_score: int | None = None
+    uas_written_score: int | None = None
+    uas_practice_score: int | None = None
+    uas_score: float | None = None
     punctuality_score: int | None = None
     final_score: float | None = None
 
@@ -256,6 +260,7 @@ class AccumulationResponse(BaseModel):
     semester: int
     uh_count: int
     unit_count: int
+    uas_practice_enabled: bool = False
     uh_weight: int | None = None
     formative_weight: int | None = None
     uts_weight: int | None = None
