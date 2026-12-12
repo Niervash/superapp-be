@@ -6,6 +6,12 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.core.database import get_db
 from app.core.deps import require_roles, resolve_owner_id
+from app.core.sync import (
+    get_idempotent_response,
+    has_optimistic_conflict,
+    raise_sync_conflict,
+    record_idempotent_response,
+)
 from app.modules.auth.models import User
 from app.modules.grades.models import (
     StudentFormativeGrade,
@@ -291,6 +297,12 @@ def _save_assessment_grades(
     current_user: User,
     payload: BatchAssessmentGradeRequest,
 ) -> BatchAssessmentGradeResponse:
+    cached_resp = get_idempotent_response(
+        db, current_user.id, payload.client_mutation_id, BatchAssessmentGradeResponse
+    )
+    if cached_resp is not None:
+        return cached_resp
+
     clean_year = payload.academic_year.strip()
     subject, allowed_classroom_ids = _resolve_grade_access(
         db, current_user, payload.subject_id, None, clean_year
@@ -331,6 +343,26 @@ def _save_assessment_grades(
 
     existing_map = {g.student_id: g for g in db.scalars(existing_stmt).all()}
 
+    if payload.check_conflicts and not payload.force_overwrite:
+        conflicts = []
+        for item in payload.records:
+            existing = existing_map.get(item.student_id)
+            if existing and has_optimistic_conflict(existing.updated_at, item.base_updated_at):
+                student = active_students[item.student_id]
+                conflicts.append(
+                    {
+                        "student_id": str(item.student_id),
+                        "student_name": student.name,
+                        "field": f"{payload.assessment_type}"
+                        + (f" {payload.uh_number}" if payload.uh_number else ""),
+                        "local_value": item.score,
+                        "server_value": existing.score,
+                        "server_updated_at": existing.updated_at.isoformat(),
+                    }
+                )
+        if conflicts:
+            raise_sync_conflict(conflicts)
+
     now = datetime.now(UTC)
     try:
         for item in payload.records:
@@ -359,7 +391,21 @@ def _save_assessment_grades(
                         updated_at=now,
                     )
                 )
+        resp = BatchAssessmentGradeResponse(
+            subject_id=payload.subject_id,
+            academic_year=clean_year,
+            semester=payload.semester,
+            assessment_type=payload.assessment_type,
+            uh_number=payload.uh_number if payload.assessment_type == "UH" else None,
+            saved_count=len(payload.records),
+        )
+        record_idempotent_response(
+            db, current_user.id, payload.client_mutation_id, "grade_assessment_batch", resp
+        )
         db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
     except Exception as exc:
         db.rollback()
         raise HTTPException(
@@ -367,14 +413,7 @@ def _save_assessment_grades(
             detail=f"Gagal menyimpan nilai: {exc}",
         )
 
-    return BatchAssessmentGradeResponse(
-        subject_id=payload.subject_id,
-        academic_year=clean_year,
-        semester=payload.semester,
-        assessment_type=payload.assessment_type,
-        uh_number=payload.uh_number if payload.assessment_type == "UH" else None,
-        saved_count=len(payload.records),
-    )
+    return resp
 
 
 @router.get("/options", response_model=GradeOptionsResponse)
@@ -825,6 +864,7 @@ def get_formative_grades(
     student_ids = [s.id for s, _ in student_rows]
 
     scores_by_student: dict[uuid.UUID, dict[int, int | None]] = {sid: {} for sid in student_ids}
+    updated_by_student: dict[uuid.UUID, dict[int, datetime | None]] = {sid: {} for sid in student_ids}
     if student_ids:
         for g in db.scalars(
             select(StudentFormativeGrade).where(
@@ -837,11 +877,14 @@ def get_formative_grades(
             )
         ).all():
             scores_by_student[g.student_id][g.formative_number] = g.score
+            updated_by_student[g.student_id][g.formative_number] = g.updated_at
 
     rows: list[FormativeStudentRow] = []
     for student, cls_name in student_rows:
         smap = scores_by_student[student.id]
+        umap = updated_by_student[student.id]
         scores = {str(i): smap.get(i) for i in range(1, formative_count + 1)}
+        updated_at_map = {str(i): umap.get(i) for i in range(1, formative_count + 1)}
         filled = [smap[i] for i in range(1, formative_count + 1) if smap.get(i) is not None]
         filled_count = len(filled)
         unit_avg = round(sum(filled) / filled_count, 1) if filled_count > 0 else None
@@ -852,6 +895,7 @@ def get_formative_grades(
                 classroom_id=student.classroom_id,
                 classroom_name=cls_name,
                 scores=scores,
+                updated_at_map=updated_at_map,
                 filled_count=filled_count,
                 unit_average=unit_avg,
             )
@@ -875,6 +919,12 @@ def upsert_formative_grades_batch(
     current_user: User = Depends(require_roles("admin", "petugas", "pengguna")),
     db: Session = Depends(get_db),
 ):
+    cached_resp = get_idempotent_response(
+        db, current_user.id, payload.client_mutation_id, BatchFormativeGradeResponse
+    )
+    if cached_resp is not None:
+        return cached_resp
+
     clean_year = payload.academic_year.strip()
     subject, allowed_classroom_ids = _resolve_grade_access(
         db, current_user, payload.subject_id, None, clean_year
@@ -921,6 +971,25 @@ def upsert_formative_grades_batch(
         ).all()
     }
 
+    if payload.check_conflicts and not payload.force_overwrite:
+        conflicts = []
+        for item in payload.records:
+            existing = existing_map.get((item.student_id, item.formative_number))
+            if existing and has_optimistic_conflict(existing.updated_at, item.base_updated_at):
+                student = active_students[item.student_id]
+                conflicts.append(
+                    {
+                        "student_id": str(item.student_id),
+                        "student_name": student.name,
+                        "field": f"Unit {payload.unit_number} F{item.formative_number}",
+                        "local_value": item.score,
+                        "server_value": existing.score,
+                        "server_updated_at": existing.updated_at.isoformat(),
+                    }
+                )
+        if conflicts:
+            raise_sync_conflict(conflicts)
+
     now = datetime.now(UTC)
     try:
         for item in payload.records:
@@ -950,7 +1019,20 @@ def upsert_formative_grades_batch(
                         updated_at=now,
                     )
                 )
+        resp = BatchFormativeGradeResponse(
+            subject_id=payload.subject_id,
+            academic_year=clean_year,
+            semester=payload.semester,
+            unit_number=payload.unit_number,
+            saved_count=len(payload.records),
+        )
+        record_idempotent_response(
+            db, current_user.id, payload.client_mutation_id, "grade_formative_batch", resp
+        )
         db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
     except Exception as exc:
         db.rollback()
         raise HTTPException(
@@ -958,13 +1040,7 @@ def upsert_formative_grades_batch(
             detail=f"Gagal menyimpan nilai formatif: {exc}",
         )
 
-    return BatchFormativeGradeResponse(
-        subject_id=payload.subject_id,
-        academic_year=clean_year,
-        semester=payload.semester,
-        unit_number=payload.unit_number,
-        saved_count=len(payload.records),
-    )
+    return resp
 
 
 @router.get("/accumulation", response_model=AccumulationResponse)

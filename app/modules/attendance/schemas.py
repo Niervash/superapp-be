@@ -50,12 +50,16 @@ class BatchAttendanceItem(BaseModel):
     student_id: uuid.UUID
     status: AttendanceStatus
     note: str | None = Field(default=None, max_length=300)
+    base_updated_at: datetime | None = None
 
 
 class BatchAttendanceRequest(BaseModel):
     classroom_id: uuid.UUID
     attendance_date: date
     records: list[BatchAttendanceItem] = Field(min_length=1)
+    client_mutation_id: str | None = Field(default=None, max_length=64)
+    check_conflicts: bool = False
+    force_overwrite: bool = False
 
 
 class BatchAttendanceResponse(BaseModel):

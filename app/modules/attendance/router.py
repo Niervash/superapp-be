@@ -7,6 +7,12 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.core.database import get_db
 from app.core.deps import require_roles, resolve_owner_id
+from app.core.sync import (
+    get_idempotent_response,
+    has_optimistic_conflict,
+    raise_sync_conflict,
+    record_idempotent_response,
+)
 from app.modules.attendance.models import Attendance
 from app.modules.attendance.schemas import (
     AttendanceClassroomOption,
@@ -258,14 +264,22 @@ def upsert_batch_attendance(
     current_user: User = Depends(require_roles("admin", "petugas", "pengguna")),
     db: Session = Depends(get_db),
 ):
+    cached_resp = get_idempotent_response(
+        db, current_user.id, payload.client_mutation_id, BatchAttendanceResponse
+    )
+    if cached_resp is not None:
+        return cached_resp
+
     owner_id = resolve_owner_id(current_user)
     classroom = _ensure_attendance_classroom_access(db, current_user, payload.classroom_id)
 
-    valid_student_ids = set(
-        db.scalars(
-            select(Student.id).where(Student.classroom_id == payload.classroom_id, Student.active.is_(True))
+    student_map = {
+        s.id: s
+        for s in db.scalars(
+            select(Student).where(Student.classroom_id == payload.classroom_id, Student.active.is_(True))
         ).all()
-    )
+    }
+    valid_student_ids = set(student_map.keys())
 
     existing_map = {
         rec.student_id: rec
@@ -277,6 +291,25 @@ def upsert_batch_attendance(
             )
         ).all()
     }
+
+    if payload.check_conflicts and not payload.force_overwrite:
+        conflicts = []
+        for item in payload.records:
+            existing = existing_map.get(item.student_id)
+            if existing and has_optimistic_conflict(existing.updated_at, item.base_updated_at):
+                student = student_map.get(item.student_id)
+                conflicts.append(
+                    {
+                        "student_id": str(item.student_id),
+                        "student_name": student.name if student else str(item.student_id),
+                        "field": "Absensi",
+                        "local_value": item.status,
+                        "server_value": existing.status,
+                        "server_updated_at": existing.updated_at.isoformat(),
+                    }
+                )
+        if conflicts:
+            raise_sync_conflict(conflicts)
 
     now = datetime.now(UTC)
     saved_statuses: list[str | None] = []
@@ -312,6 +345,15 @@ def upsert_batch_attendance(
                 )
             saved_statuses.append(item.status)
 
+        resp = BatchAttendanceResponse(
+            classroom_id=payload.classroom_id,
+            attendance_date=payload.attendance_date,
+            saved_count=len(payload.records),
+            counts=_compute_counts(saved_statuses),
+        )
+        record_idempotent_response(
+            db, current_user.id, payload.client_mutation_id, "attendance_batch", resp
+        )
         db.commit()
     except HTTPException:
         db.rollback()
@@ -320,9 +362,4 @@ def upsert_batch_attendance(
         db.rollback()
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Gagal menyimpan absensi: {exc}")
 
-    return BatchAttendanceResponse(
-        classroom_id=payload.classroom_id,
-        attendance_date=payload.attendance_date,
-        saved_count=len(payload.records),
-        counts=_compute_counts(saved_statuses),
-    )
+    return resp

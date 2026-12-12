@@ -106,6 +106,7 @@ class AssessmentGradesResponse(BaseModel):
 class BatchAssessmentGradeItem(BaseModel):
     student_id: uuid.UUID
     score: int | None = Field(default=None, ge=0, le=100)
+    base_updated_at: datetime | None = None
 
 
 class BatchAssessmentGradeRequest(BaseModel):
@@ -115,6 +116,9 @@ class BatchAssessmentGradeRequest(BaseModel):
     assessment_type: AssessmentType
     uh_number: int | None = Field(default=None, ge=1, le=20)
     records: list[BatchAssessmentGradeItem] = Field(min_length=1)
+    client_mutation_id: str | None = Field(default=None, max_length=64)
+    check_conflicts: bool = False
+    force_overwrite: bool = False
 
     @model_validator(mode="after")
     def validate_assessment_target(self):
@@ -198,6 +202,7 @@ class FormativeStudentRow(BaseModel):
     classroom_id: uuid.UUID
     classroom_name: str
     scores: dict[str, int | None]
+    updated_at_map: dict[str, datetime | None] = Field(default_factory=dict)
     filled_count: int
     unit_average: float | None = None
 
@@ -217,6 +222,7 @@ class BatchFormativeGradeItem(BaseModel):
     student_id: uuid.UUID
     formative_number: int = Field(ge=1, le=20)
     score: int | None = Field(default=None, ge=0, le=100)
+    base_updated_at: datetime | None = None
 
 
 class BatchFormativeGradeRequest(BaseModel):
@@ -225,6 +231,9 @@ class BatchFormativeGradeRequest(BaseModel):
     semester: int = Field(default=1, ge=1, le=2)
     unit_number: int = Field(ge=1, le=20)
     records: list[BatchFormativeGradeItem] = Field(min_length=1)
+    client_mutation_id: str | None = Field(default=None, max_length=64)
+    check_conflicts: bool = False
+    force_overwrite: bool = False
 
 
 class BatchFormativeGradeResponse(BaseModel):
