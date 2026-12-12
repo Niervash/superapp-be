@@ -31,7 +31,8 @@ def client(db_engine):
     with db_engine.begin() as conn:
         conn.execute(
             text(
-                "TRUNCATE TABLE subject_assessment_configs, teacher_assignment_subjects, "
+                "TRUNCATE TABLE student_formative_grades, subject_unit_configs, "
+                "subject_assessment_configs, teacher_assignment_subjects, "
                 "teacher_assignment_classrooms, teacher_assignments, subjects, student_grades, "
                 "import_runs, attendances, students, classrooms, education_levels, users "
                 "RESTART IDENTITY CASCADE"
@@ -836,9 +837,12 @@ def test_subject_assessment_config_semester_uts_uas_and_preserve_old_grades(clie
             "academic_year": "2026/2027",
             "semester": 1,
             "uh_count": 4,
+            "unit_count": 2,
             "uh_weight": 40,
+            "formative_weight": 0,
             "uts_weight": 30,
             "uas_weight": 30,
+            "punctuality_weight": 0,
         },
         headers=guru_headers,
     )
@@ -912,9 +916,12 @@ def test_subject_assessment_config_semester_uts_uas_and_preserve_old_grades(clie
             "academic_year": "2026/2027",
             "semester": 1,
             "uh_count": 2,
+            "unit_count": 2,
             "uh_weight": 40,
+            "formative_weight": 0,
             "uts_weight": 30,
             "uas_weight": 30,
+            "punctuality_weight": 0,
         },
         headers=admin_headers,
     ).status_code == 200
@@ -934,9 +941,12 @@ def test_subject_assessment_config_semester_uts_uas_and_preserve_old_grades(clie
             "academic_year": "2026/2027",
             "semester": 1,
             "uh_count": 4,
+            "unit_count": 2,
             "uh_weight": 40,
+            "formative_weight": 0,
             "uts_weight": 30,
             "uas_weight": 30,
+            "punctuality_weight": 0,
         },
         headers=admin_headers,
     ).status_code == 200
@@ -946,6 +956,121 @@ def test_subject_assessment_config_semester_uts_uas_and_preserve_old_grades(clie
     ).json()
     assert acc1_restored["rows"][0]["uh_scores"]["3"] == 70
     assert acc1_restored["rows"][0]["uh_scores"]["4"] == 100
+
+    # Formative config & grades per Unit + Punctuality + 5-component final score
+    assert client.put(
+        "/api/grades/formative/config",
+        json={
+            "subject_id": mtk["id"],
+            "academic_year": "2026/2027",
+            "semester": 1,
+            "unit_count": 2,
+            "unit_number": 1,
+            "formative_count": 2,
+        },
+        headers=guru_headers,
+    ).status_code == 200
+    assert client.put(
+        "/api/grades/formative/config",
+        json={
+            "subject_id": mtk["id"],
+            "academic_year": "2026/2027",
+            "semester": 1,
+            "unit_number": 2,
+            "formative_count": 2,
+        },
+        headers=guru_headers,
+    ).status_code == 200
+
+    assert client.put(
+        "/api/grades/formative/batch",
+        json={
+            "subject_id": mtk["id"],
+            "academic_year": "2026/2027",
+            "semester": 1,
+            "unit_number": 1,
+            "records": [
+                {"student_id": student["id"], "formative_number": 1, "score": 80},
+                {"student_id": student["id"], "formative_number": 2, "score": 100},
+            ],
+        },
+        headers=guru_headers,
+    ).status_code == 200
+    assert client.put(
+        "/api/grades/formative/batch",
+        json={
+            "subject_id": mtk["id"],
+            "academic_year": "2026/2027",
+            "semester": 1,
+            "unit_number": 2,
+            "records": [
+                {"student_id": student["id"], "formative_number": 1, "score": 70},
+                {"student_id": student["id"], "formative_number": 2, "score": 90},
+            ],
+        },
+        headers=guru_headers,
+    ).status_code == 200
+
+    # Punctuality score
+    assert client.put(
+        "/api/grades/assessment/batch",
+        json={
+            "subject_id": mtk["id"],
+            "academic_year": "2026/2027",
+            "semester": 1,
+            "assessment_type": "PUNCTUALITY",
+            "records": [{"student_id": student["id"], "score": 90}],
+        },
+        headers=guru_headers,
+    ).status_code == 200
+
+    # Weight sum validation (!= 100% -> 422)
+    assert client.put(
+        "/api/grades/config",
+        json={
+            "subject_id": mtk["id"],
+            "academic_year": "2026/2027",
+            "semester": 1,
+            "uh_count": 4,
+            "unit_count": 2,
+            "uh_weight": 35,
+            "formative_weight": 5,
+            "uts_weight": 25,
+            "uas_weight": 30,
+            "punctuality_weight": 10,
+        },
+        headers=guru_headers,
+    ).status_code == 422
+
+    # Valid 5-component weights: UH 35%, Formatif 5%, UTS 25%, UAS 30%, Punctuality 5%
+    assert client.put(
+        "/api/grades/config",
+        json={
+            "subject_id": mtk["id"],
+            "academic_year": "2026/2027",
+            "semester": 1,
+            "uh_count": 4,
+            "unit_count": 2,
+            "uh_weight": 35,
+            "formative_weight": 5,
+            "uts_weight": 25,
+            "uas_weight": 30,
+            "punctuality_weight": 5,
+        },
+        headers=guru_headers,
+    ).status_code == 200
+
+    # Unit 1 avg = 90.0, Unit 2 avg = 80.0 -> formative_average = 85.0
+    # Final = (85.0*35 + 85.0*5 + 85*25 + 90*30 + 90*5) / 100 = (2975+425+2125+2700+450)/100 = 86.75 -> 86.8
+    acc_full = client.get(
+        f"/api/grades/accumulation?subject_id={mtk['id']}&academic_year=2026/2027&semester=1",
+        headers=guru_headers,
+    ).json()
+    row_full = acc_full["rows"][0]
+    assert row_full["unit_averages"] == {"1": 90.0, "2": 80.0}
+    assert row_full["formative_average"] == 85.0
+    assert row_full["punctuality_score"] == 90
+    assert row_full["final_score"] == 86.8
 
 
 
