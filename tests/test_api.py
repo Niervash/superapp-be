@@ -31,7 +31,8 @@ def client(db_engine):
     with db_engine.begin() as conn:
         conn.execute(
             text(
-                "TRUNCATE TABLE student_formative_grades, subject_unit_configs, "
+                "TRUNCATE TABLE sarana_submission_items, sarana_submissions, "
+                "student_formative_grades, subject_unit_configs, "
                 "subject_assessment_configs, teacher_assignment_subjects, "
                 "teacher_assignment_classrooms, teacher_assignments, subjects, student_grades, "
                 "import_runs, attendances, students, classrooms, education_levels, users "
@@ -1074,3 +1075,310 @@ def test_subject_assessment_config_semester_uts_uas_and_preserve_old_grades(clie
 
 
 
+
+
+def test_sarpras_public_levels_submission_and_admin_review(client: TestClient):
+    from decimal import Decimal
+
+    admin_headers = _login(client, "admin", "admin123")
+    for code, name, min_grade, max_grade in [
+        ("SD", "Sekolah Dasar", 1, 6),
+        ("SMP", "Sekolah Menengah Pertama", 7, 9),
+        ("SMA", "Sekolah Menengah Atas", 10, 12),
+    ]:
+        created_level = client.post(
+            "/api/teaching/levels",
+            json={"code": code, "name": name, "min_grade": min_grade, "max_grade": max_grade},
+            headers=admin_headers,
+        )
+        assert created_level.status_code == 201, created_level.text
+    client.post("/api/auth/logout")
+
+    levels_res = client.get("/api/sarpras/levels")
+    assert levels_res.status_code == 200, levels_res.text
+    levels = levels_res.json()
+    codes = {level["code"] for level in levels}
+    assert {"SD", "SMP", "SMA"} <= codes
+    sd = next(level for level in levels if level["code"] == "SD")
+
+    payload = {
+        "teacher_name": "Guru Sari",
+        "education_level_id": sd["id"],
+        "subject": "Matematika",
+        "classroom": "4A",
+        "submission_month": "2026-12",
+        "items": [
+            {"item_name": "Spidol", "unit_price": 12500.5, "quantity": 2},
+            {"item_name": "Kertas HVS", "unit_price": 50000, "quantity": 1.5},
+        ],
+    }
+    res = client.post("/api/sarpras/submissions", json=payload)
+    assert res.status_code == 201, res.text
+    data = res.json()
+    assert data["receipt_number"].startswith("PGJ-202612-")
+    assert data["status"] == "Diajukan"
+    assert data["item_count"] == 2
+    assert Decimal(str(data["total_amount"])) == Decimal("100001.00")
+    assert data["submitted_at"]
+
+    # Public users cannot list or inspect other submissions.
+    assert client.get("/api/sarpras/submissions").status_code == 401
+    assert client.get("/api/sarpras/submissions/00000000-0000-0000-0000-000000000001").status_code == 401
+
+    petugas_headers = _login(client, "petugas", "petugas123")
+    assert client.get("/api/sarpras/submissions", headers=petugas_headers).status_code == 403
+
+    admin_headers = _login(client, "admin", "admin123")
+    listed = client.get("/api/sarpras/submissions?status=Diajukan", headers=admin_headers)
+    assert listed.status_code == 200, listed.text
+    rows = listed.json()
+    assert len(rows) == 1
+    assert rows[0]["teacher_name"] == "Guru Sari"
+    assert rows[0]["education_level_code"] == "SD"
+    assert rows[0]["item_count"] == 2
+    assert Decimal(str(rows[0]["total_amount"])) == Decimal("100001.00")
+
+    detail = client.get(f"/api/sarpras/submissions/{rows[0]['id']}", headers=admin_headers)
+    assert detail.status_code == 200, detail.text
+    items = detail.json()["items"]
+    assert [item["item_name"] for item in items] == ["Spidol", "Kertas HVS"]
+    assert Decimal(str(items[0]["line_total"])) == Decimal("25001.00")
+    assert Decimal(str(items[1]["line_total"])) == Decimal("75000.00")
+
+
+def test_sarpras_submission_validation(client: TestClient):
+    admin_headers = _login(client, "admin", "admin123")
+    assert (
+        client.post(
+            "/api/teaching/levels",
+            json={"code": "SD", "name": "Sekolah Dasar", "min_grade": 1, "max_grade": 6},
+            headers=admin_headers,
+        ).status_code
+        == 201
+    )
+    client.post("/api/auth/logout")
+
+    levels = client.get("/api/sarpras/levels").json()
+    sd = next(level for level in levels if level["code"] == "SD")
+    base = {
+        "teacher_name": "Guru Sari",
+        "education_level_id": sd["id"],
+        "subject": "IPA",
+        "classroom": "5B",
+        "submission_month": "2026-12",
+        "items": [{"item_name": "Kaca pembesar", "unit_price": 25000, "quantity": 1}],
+    }
+
+    assert client.post("/api/sarpras/submissions", json={**base, "items": []}).status_code == 422
+    assert (
+        client.post(
+            "/api/sarpras/submissions",
+            json={**base, "items": [{"item_name": "X", "unit_price": 0, "quantity": 1}]},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            "/api/sarpras/submissions",
+            json={**base, "items": [{"item_name": "X", "unit_price": 1000, "quantity": -1}]},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            "/api/sarpras/submissions",
+            json={**base, "items": [{"item_name": "   ", "unit_price": 1000, "quantity": 1}]},
+        ).status_code
+        == 422
+    )
+    assert client.post("/api/sarpras/submissions", json={**base, "teacher_name": "  "}).status_code == 422
+    assert client.post("/api/sarpras/submissions", json={**base, "submission_month": "2026-13"}).status_code == 422
+    assert (
+        client.post(
+            "/api/sarpras/submissions",
+            json={**base, "education_level_id": "00000000-0000-0000-0000-000000000001"},
+        ).status_code
+        == 400
+    )
+    assert client.post("/api/sarpras/submissions", json={**base, "total_amount": 1}).status_code == 422
+
+    admin_headers = _login(client, "admin", "admin123")
+    deactivate = client.patch(f"/api/teaching/levels/{sd['id']}", json={"active": False}, headers=admin_headers)
+    assert deactivate.status_code == 200
+    assert client.post("/api/sarpras/submissions", json=base).status_code == 400
+
+
+def _docx_all_text(document) -> str:
+    chunks = [paragraph.text for paragraph in document.paragraphs]
+
+    def collect_container(container):
+        for table in container.tables:
+            for row in table.rows:
+                for cell in row.cells:
+                    chunks.extend(paragraph.text for paragraph in cell.paragraphs)
+                    for nested in cell.tables:
+                        collect_container(nested)
+
+    collect_container(document)
+    for section in document.sections:
+        chunks.extend(paragraph.text for paragraph in section.header.paragraphs)
+        chunks.extend(paragraph.text for paragraph in section.footer.paragraphs)
+        collect_container(section.header)
+        collect_container(section.footer)
+    return "\n".join(chunks)
+
+
+def test_sarpras_admin_filters_and_docx_export(client: TestClient, tmp_path, monkeypatch):
+    from decimal import Decimal
+    from io import BytesIO
+
+    from docx import Document
+
+    from app.core.config import get_settings
+
+    admin_headers = _login(client, "admin", "admin123")
+    level_ids = {}
+    for code, name, min_grade, max_grade in [
+        ("SD", "Sekolah Dasar", 1, 6),
+        ("SMP", "Sekolah Menengah Pertama", 7, 9),
+    ]:
+        created = client.post(
+            "/api/teaching/levels",
+            json={"code": code, "name": name, "min_grade": min_grade, "max_grade": max_grade},
+            headers=admin_headers,
+        )
+        assert created.status_code == 201, created.text
+        level_ids[code] = created.json()["id"]
+
+    sari_payload = {
+        "teacher_name": "Guru Sari",
+        "education_level_id": level_ids["SD"],
+        "subject": "Matematika",
+        "classroom": "4A",
+        "submission_month": "2026-12",
+        "items": [
+            {"item_name": "Spidol", "unit_price": 12500.5, "quantity": 2},
+            {"item_name": "Kertas HVS", "unit_price": 50000, "quantity": 1.5},
+        ],
+    }
+    budi_payload = {
+        "teacher_name": "Guru Budi",
+        "education_level_id": level_ids["SMP"],
+        "subject": "IPA",
+        "classroom": "8B",
+        "submission_month": "2026-11",
+        "items": [{"item_name": "Proyektor", "unit_price": 750000, "quantity": 1}],
+    }
+    sari_res = client.post("/api/sarpras/submissions", json=sari_payload)
+    assert sari_res.status_code == 201, sari_res.text
+    budi_res = client.post("/api/sarpras/submissions", json=budi_payload)
+    assert budi_res.status_code == 201, budi_res.text
+    sari = sari_res.json()
+    budi = budi_res.json()
+
+    def list_rows(**params):
+        res = client.get("/api/sarpras/submissions", params=params, headers=admin_headers)
+        assert res.status_code == 200, res.text
+        return res.json()
+
+    assert {row["teacher_name"] for row in list_rows(month="2026-12")} == {"Guru Sari"}
+    assert {row["teacher_name"] for row in list_rows(teacher_name="sari")} == {"Guru Sari"}
+    assert {row["teacher_name"] for row in list_rows(subject="matematika")} == {"Guru Sari"}
+    assert {row["teacher_name"] for row in list_rows(classroom="8b")} == {"Guru Budi"}
+    assert {row["teacher_name"] for row in list_rows(education_level_id=level_ids["SMP"])} == {
+        "Guru Budi"
+    }
+    assert {row["teacher_name"] for row in list_rows(status="Diajukan")} == {
+        "Guru Sari",
+        "Guru Budi",
+    }
+    assert list_rows(month="2026-12", subject="IPA") == []
+    assert client.get(
+        "/api/sarpras/submissions?month=2026-13", headers=admin_headers
+    ).status_code == 422
+    sari_id = next(
+        row["id"] for row in list_rows() if row["receipt_number"] == sari["receipt_number"]
+    )
+
+    export_url = f"/api/sarpras/submissions/{sari_id}/export"
+    client.cookies.clear()
+    assert client.get(export_url).status_code == 401
+    petugas_headers = _login(client, "petugas", "petugas123")
+    assert client.get(export_url, headers=petugas_headers).status_code == 403
+    assert client.get(
+        "/api/sarpras/submissions/00000000-0000-0000-0000-000000000001/export",
+        headers=admin_headers,
+    ).status_code == 404
+
+    exported = client.get(export_url, headers=admin_headers)
+    assert exported.status_code == 200, exported.text
+    assert (
+        exported.headers["content-type"]
+        == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    )
+    expected_filename = f"Pengajuan-Sarpras-{sari['receipt_number']}.docx"
+    assert f'filename="{expected_filename}"' in exported.headers["content-disposition"]
+
+    document = Document(BytesIO(exported.content))
+    text = _docx_all_text(document)
+    assert "{{" not in text
+    assert sari["receipt_number"] in text
+    assert "Guru Sari" in text
+    assert "SD — Sekolah Dasar" in text
+    assert "Matematika" in text
+    assert "4A" in text
+    assert "Desember 2026" in text
+    assert "Diajukan" in text
+    assert text.count("Spidol") == 1
+    assert text.count("Kertas HVS") == 1
+    assert "Rp 12.500,50" in text
+    assert "Rp 25.001,00" in text
+    assert "Rp 75.000,00" in text
+    assert "Rp 100.001,00" in text
+    assert "1,5" in text
+    assert "Jumlah baris: 2" in text
+    assert "Proyektor" not in text
+
+    monkeypatch.setenv("SARPRAS_TEMPLATE_PATH", str(tmp_path / "template-tidak-ada.docx"))
+    get_settings.cache_clear()
+    try:
+        missing_res = client.get(export_url, headers=admin_headers)
+        assert missing_res.status_code == 500
+        assert "Template ekspor tidak ditemukan" in missing_res.json()["detail"]
+    finally:
+        monkeypatch.delenv("SARPRAS_TEMPLATE_PATH", raising=False)
+        get_settings.cache_clear()
+
+    custom_path = tmp_path / "template-kustom.docx"
+    custom_doc = Document()
+    heading = custom_doc.add_paragraph()
+    heading.add_run("KUSTOM ")
+    heading.add_run("{{receipt_")
+    heading.add_run("number}} | {{teacher_name}}")
+    custom_doc.add_paragraph("TOTAL {{total_amount}}")
+    custom_table = custom_doc.add_table(rows=2, cols=2)
+    custom_table.cell(0, 0).text = "Barang"
+    custom_table.cell(0, 1).text = "Total"
+    item_paragraph = custom_table.cell(1, 0).paragraphs[0]
+    item_paragraph.add_run("{{item_")
+    item_paragraph.add_run("no}} - {{item_name}}")
+    custom_table.cell(1, 1).text = "{{line_total}}"
+    custom_doc.save(custom_path)
+
+    monkeypatch.setenv("SARPRAS_TEMPLATE_PATH", str(custom_path))
+    get_settings.cache_clear()
+    try:
+        custom_res = client.get(export_url, headers=admin_headers)
+        assert custom_res.status_code == 200, custom_res.text
+        custom_text = _docx_all_text(Document(BytesIO(custom_res.content)))
+        assert "{{" not in custom_text
+        assert f"KUSTOM {sari['receipt_number']} | Guru Sari" in custom_text
+        assert "1 - Spidol" in custom_text
+        assert "2 - Kertas HVS" in custom_text
+        assert "Rp 25.001,00" in custom_text
+        assert "Rp 75.000,00" in custom_text
+        assert "TOTAL Rp 100.001,00" in custom_text
+        assert Decimal("100001.00") == Decimal(str(sari["total_amount"]))
+    finally:
+        monkeypatch.delenv("SARPRAS_TEMPLATE_PATH", raising=False)
+        get_settings.cache_clear()

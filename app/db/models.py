@@ -9,6 +9,7 @@ from app.modules.grades.models import (
     SubjectUnitConfig,
 )
 from app.modules.importer.models import ImportRun
+from app.modules.sarpras.models import SaranaSubmission, SaranaSubmissionItem
 from app.modules.students.models import Classroom, Student
 from app.modules.teaching.models import (
     EducationLevel,
@@ -35,4 +36,6 @@ __all__ = [
     "TeacherAssignment",
     "teacher_assignment_classrooms",
     "teacher_assignment_subjects",
+    "SaranaSubmission",
+    "SaranaSubmissionItem",
 ]

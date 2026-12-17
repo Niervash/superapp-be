@@ -12,6 +12,7 @@ from app.modules.auth.router import router as auth_router
 from app.modules.grades.router import router as grades_router
 from app.modules.importer.router import router as importer_router
 from app.modules.reports.router import router as reports_router
+from app.modules.sarpras.router import router as sarpras_router
 from app.modules.students.router import router as students_router
 from app.modules.teaching.models import EducationLevel
 from app.modules.teaching.router import router as teaching_router
@@ -35,7 +36,7 @@ def seed_initial_admin() -> None:
 
 
 def seed_default_education_levels() -> None:
-    """Ensure default SD (1-6) and SMP (7-9) education levels exist if table is empty."""
+    """Ensure default SD, SMP, and SMA education levels exist if table is empty."""
     with SessionLocal() as db:
         level_count = db.scalar(select(func.count(EducationLevel.id))) or 0
         if level_count == 0:
@@ -43,6 +44,7 @@ def seed_default_education_levels() -> None:
                 [
                     EducationLevel(code="SD", name="Sekolah Dasar", min_grade=1, max_grade=6, active=True),
                     EducationLevel(code="SMP", name="Sekolah Menengah Pertama", min_grade=7, max_grade=9, active=True),
+                    EducationLevel(code="SMA", name="Sekolah Menengah Atas", min_grade=10, max_grade=12, active=True),
                 ]
             )
             db.commit()
@@ -79,3 +81,4 @@ app.include_router(attendance_router, prefix="/api")
 app.include_router(reports_router, prefix="/api")
 app.include_router(grades_router, prefix="/api")
 app.include_router(teaching_router, prefix="/api")
+app.include_router(sarpras_router, prefix="/api")
