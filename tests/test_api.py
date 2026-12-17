@@ -31,7 +31,8 @@ def client(db_engine):
     with db_engine.begin() as conn:
         conn.execute(
             text(
-                "TRUNCATE TABLE arsip_surat, sarana_submission_items, sarana_submissions, "
+                "TRUNCATE TABLE arsip_surat, arsip_surat_categories, arsip_surat_counters, "
+                "sarana_submission_items, sarana_submissions, "
                 "student_formative_grades, subject_unit_configs, "
                 "subject_assessment_configs, teacher_assignment_subjects, "
                 "teacher_assignment_classrooms, teacher_assignments, subjects, student_grades, "
@@ -1509,8 +1510,27 @@ def test_tu_role_arsip_surat_security_and_dashboard(
         assert exported_sarpras.status_code == 200, exported_sarpras.text
         assert exported_sarpras.content.startswith(b"PK")
 
+    def create_category(name, code, number_format, active=True, headers=None):
+        return client.post(
+            "/api/arsip-surat/categories",
+            json={
+                "name": name,
+                "code": code,
+                "number_format": number_format,
+                "active": active,
+            },
+            headers=tu_headers if headers is None else headers,
+        )
+
+    def preview_number(payload, headers=None):
+        return client.post(
+            "/api/arsip-surat/number-preview",
+            json=payload,
+            headers=tu_headers if headers is None else headers,
+        )
+
     def create_surat(
-        number,
+        category_id,
         date_value,
         subject,
         status_value,
@@ -1520,24 +1540,170 @@ def test_tu_role_arsip_surat_security_and_dashboard(
         content=None,
         mime=None,
         headers=None,
+        **extra,
     ):
         data = {
-            "letter_number": number,
+            "category_id": category_id,
             "letter_date": date_value,
             "subject": subject,
             "status": status_value,
             "document_access": access,
         }
+        data.update(extra)
         files = None
         if content is not None:
             files = {"document": (filename, content, mime)}
         return client.post(
-            "/api/arsip-surat", data=data, files=files, headers=headers or tu_headers
+            "/api/arsip-surat",
+            data=data,
+            files=files,
+            headers=tu_headers if headers is None else headers,
         )
+
+    def list_tu(**params):
+        res = client.get("/api/arsip-surat", params=params, headers=tu_headers)
+        assert res.status_code == 200, res.text
+        return res.json()
+
+    # Clear the login cookie set by _login so unauthenticated calls are truly anonymous.
+    client.cookies.clear()
+    # Category and preview endpoints are TU-only and require authentication.
+    assert client.get("/api/arsip-surat/categories").status_code == 401
+    assert client.post("/api/arsip-surat/categories", json={}).status_code == 401
+    assert preview_number({}, headers={}).status_code == 401
+    for headers in (admin_headers, petugas_headers, guru_headers):
+        assert client.get("/api/arsip-surat/categories", headers=headers).status_code == 403
+        assert client.post("/api/arsip-surat/categories", json={}, headers=headers).status_code == 403
+        assert preview_number({}, headers=headers).status_code == 403
+
+    # Category and format validation happens before anything is persisted.
+    invalid_categories = [
+        {"name": " ", "code": "SK", "number_format": "SK/{nomor:3}"}
+    ]
+    invalid_categories += [
+        {"name": "Kategori", "code": code, "number_format": "SK/{nomor:3}"}
+        for code in ("", "SK 01", "SK/01", "x" * 31)
+    ]
+    invalid_categories += [
+        {"name": name, "code": "SK", "number_format": number_format}
+        for name, number_format in (
+            ("x" * 101, "SK/{nomor:3}"),
+            ("Kategori", ""),
+            ("Kategori", "SK/{tahun}"),
+            ("Kategori", "SK/{nomor}/{unknown}"),
+            ("Kategori", "SK/{nomor:0}"),
+            ("Kategori", "SK/{nomor:11}"),
+            ("Kategori", "SK/{{nomor}}"),
+            ("Kategori", "SK/{nomor}" + "x" * 120),
+        )
+    ]
+    for payload in invalid_categories:
+        res = create_category(**payload)
+        assert res.status_code == 422, (payload, res.text)
+    assert client.get("/api/arsip-surat/categories", headers=tu_headers).json() == []
+
+    sk_res = create_category(
+        "  Surat   Keputusan  ",
+        " SK ",
+        "  SK/{nomor:3}/{kode}/{bulan_romawi}/{tahun}  ",
+    )
+    assert sk_res.status_code == 201, sk_res.text
+    sk = sk_res.json()
+    assert sk["name"] == "Surat Keputusan"
+    assert sk["code"] == "SK"
+    assert sk["number_format"] == "SK/{nomor:3}/{kode}/{bulan_romawi}/{tahun}"
+    assert sk["active"] is True
+
+    und_res = create_category(
+        "Undangan", "UND", "UND/{nomor:3}/{kode}/{bulan}/{tahun_2}"
+    )
+    assert und_res.status_code == 201, und_res.text
+    und = und_res.json()
+
+    duplicate_code = create_category("Duplikat", "sk", "DUP/{nomor}")
+    assert duplicate_code.status_code == 409, duplicate_code.text
+    duplicate_update = client.patch(
+        f"/api/arsip-surat/categories/{und['id']}",
+        json={"code": "sk"},
+        headers=tu_headers,
+    )
+    assert duplicate_update.status_code == 409, duplicate_update.text
+    own_code_update = client.patch(
+        f"/api/arsip-surat/categories/{und['id']}",
+        json={"code": "UND"},
+        headers=tu_headers,
+    )
+    assert own_code_update.status_code == 200, own_code_update.text
+    invalid_update = client.patch(
+        f"/api/arsip-surat/categories/{sk['id']}",
+        json={"number_format": "{tahun}"},
+        headers=tu_headers,
+    )
+    assert invalid_update.status_code == 422, invalid_update.text
+    assert client.get(
+        f"/api/arsip-surat/categories/{sk['id']}", headers=tu_headers
+    ).json()["number_format"] == sk["number_format"]
+
+    assert [row["code"] for row in client.get(
+        "/api/arsip-surat/categories", params={"q": "undangan"}, headers=tu_headers
+    ).json()] == ["UND"]
+    assert [row["id"] for row in client.get(
+        "/api/arsip-surat/categories", params={"active": False}, headers=tu_headers
+    ).json()] == []
+    assert client.get(
+        "/api/arsip-surat/categories/00000000-0000-0000-0000-000000000000",
+        headers=tu_headers,
+    ).status_code == 404
+
+    # Preview is global, does not reserve a sequence, and supports unsaved formats.
+    preview_sk = preview_number({"category_id": sk["id"], "letter_date": "2026-12-01"})
+    assert preview_sk.status_code == 200, preview_sk.text
+    assert preview_sk.json() == {"preview": "SK/001/SK/XII/2026", "sequence": 1}
+    preview_und = preview_number({"category_id": und["id"], "letter_date": "2026-12-05"})
+    assert preview_und.status_code == 200, preview_und.text
+    assert preview_und.json() == {"preview": "UND/001/UND/12/26", "sequence": 1}
+    preview_raw = preview_number(
+        {
+            "code": "X",
+            "number_format": "{nomor:2}/{kode}/{bulan_romawi}/{tahun}",
+            "letter_date": "2026-12-01",
+        }
+    )
+    assert preview_raw.status_code == 200, preview_raw.text
+    assert preview_raw.json() == {"preview": "01/X/XII/2026", "sequence": 1}
+    assert preview_number({}).status_code == 422
+    assert preview_number({"code": "X"}).status_code == 422
+    assert preview_number(
+        {"code": "X", "number_format": "{tahun}", "letter_date": "2026-12-01"}
+    ).status_code == 422
+    assert preview_number(
+        {
+            "category_id": "00000000-0000-0000-0000-000000000000",
+            "letter_date": "2026-12-01",
+        }
+    ).status_code == 404
+
+    # Inactive categories cannot be used to create letters or reserve a number.
+    inactive_res = create_category("Nonaktif", "OFF", "OFF/{nomor}", active=False)
+    assert inactive_res.status_code == 201, inactive_res.text
+    inactive = inactive_res.json()
+    assert client.post(
+        "/api/arsip-surat/number-preview",
+        json={"category_id": inactive["id"], "letter_date": "2026-12-01"},
+        headers=tu_headers,
+    ).status_code == 422
+    assert create_surat(
+        inactive["id"], "2026-12-01", "Gagal", "Draft", "hanya_tu"
+    ).status_code == 422
+    assert client.delete(
+        f"/api/arsip-surat/categories/{inactive['id']}", headers=tu_headers
+    ).status_code == 204
+    assert client.get(
+        f"/api/arsip-surat/categories/{inactive['id']}", headers=tu_headers
+    ).status_code == 404
 
     pdf_001 = b"%PDF-1.4\nIsi surat 001"
     pdf_002 = b"%PDF-1.4\nIsi surat 002"
-    pdf_003 = b"%PDF-1.4\nIsi surat 003"
     docx_003 = b"PK\x03\x04Isi dokumen 003"
 
     # No issued letter yet: latest is null, teachers see nothing.
@@ -1545,8 +1711,35 @@ def test_tu_role_arsip_surat_security_and_dashboard(
     assert client.get("/api/arsip-surat/latest", headers=guru_headers).json() is None
     assert client.get("/api/arsip-surat", headers=guru_headers).json() == []
 
+    # TU cannot override automatic numbering or use missing/inactive categories.
+    manual_res = create_surat(
+        sk["id"],
+        "2026-12-01",
+        "Manual",
+        "Draft",
+        "hanya_tu",
+        letter_number="999/TU/2026",
+    )
+    assert manual_res.status_code == 422, manual_res.text
+    assert client.post(
+        "/api/arsip-surat",
+        data={"letter_date": "2026-12-01", "subject": "Tanpa Kategori"},
+        headers=tu_headers,
+    ).status_code == 422
+    assert create_surat(
+        "00000000-0000-0000-0000-000000000000",
+        "2026-12-01",
+        "Kategori Hilang",
+        "Draft",
+        "hanya_tu",
+    ).status_code == 404
+    assert preview_number(
+        {"category_id": sk["id"], "letter_date": "2026-12-01"}
+    ).json()["sequence"] == 1
+
+    # First saved letter consumes global sequence 1 even though it is a Draft.
     res_001 = create_surat(
-        "001/TU/2026",
+        sk["id"],
         "2026-12-01",
         "Undangan Rapat",
         "Draft",
@@ -1557,29 +1750,32 @@ def test_tu_role_arsip_surat_security_and_dashboard(
     )
     assert res_001.status_code == 201, res_001.text
     surat_001 = res_001.json()
+    assert surat_001["letter_number"] == "SK/001/SK/XII/2026"
+    assert surat_001["category_id"] == sk["id"]
+    assert surat_001["category_name"] == "Surat Keputusan"
+    assert surat_001["category_code"] == "SK"
     assert surat_001["has_document"] is True
     assert surat_001["issued_at"] is None
-    # Draft must not appear as latest/visible to teachers, but TU can download its file.
     assert client.get("/api/arsip-surat/latest", headers=tu_headers).json() is None
     assert client.get("/api/arsip-surat", headers=guru_headers).json() == []
-    assert (
-        client.get(f"/api/arsip-surat/{surat_001['id']}", headers=guru_headers).status_code
-        == 404
-    )
-    assert (
-        client.get(
-            f"/api/arsip-surat/{surat_001['id']}/dokumen", headers=guru_headers
-        ).status_code
-        == 404
-    )
+    assert client.get(
+        f"/api/arsip-surat/{surat_001['id']}", headers=guru_headers
+    ).status_code == 404
+    assert client.get(
+        f"/api/arsip-surat/{surat_001['id']}/dokumen", headers=guru_headers
+    ).status_code == 404
     tu_draft_doc = client.get(
         f"/api/arsip-surat/{surat_001['id']}/dokumen", headers=tu_headers
     )
     assert tu_draft_doc.status_code == 200
     assert tu_draft_doc.content == pdf_001
+    assert client.delete(
+        f"/api/arsip-surat/categories/{sk['id']}", headers=tu_headers
+    ).status_code == 409
 
+    # Different category uses the same global sequence: 002, not reset to 001.
     res_002 = create_surat(
-        "002/TU/2026",
+        und["id"],
         "2026-12-05",
         "Rapat Guru",
         "Diterbitkan",
@@ -1590,11 +1786,12 @@ def test_tu_role_arsip_surat_security_and_dashboard(
     )
     assert res_002.status_code == 201, res_002.text
     surat_002 = res_002.json()
+    assert surat_002["letter_number"] == "UND/002/UND/12/26"
     assert surat_002["issued_at"] is not None
-    assert client.get("/api/arsip-surat/latest", headers=tu_headers).json()["letter_number"] == "002/TU/2026"
-    assert client.get("/api/arsip-surat/latest", headers=guru_headers).json()["letter_number"] == "002/TU/2026"
+    assert client.get("/api/arsip-surat/latest", headers=tu_headers).json()["letter_number"] == surat_002["letter_number"]
+    assert client.get("/api/arsip-surat/latest", headers=guru_headers).json()["letter_number"] == surat_002["letter_number"]
     guru_rows = client.get("/api/arsip-surat", headers=guru_headers).json()
-    assert [row["letter_number"] for row in guru_rows] == ["002/TU/2026"]
+    assert [row["letter_number"] for row in guru_rows] == [surat_002["letter_number"]]
     assert guru_rows[0]["document_access"] == "semua_guru"
     assert client.get(f"/api/arsip-surat/{surat_002['id']}", headers=guru_headers).status_code == 200
     guru_doc = client.get(
@@ -1606,7 +1803,7 @@ def test_tu_role_arsip_surat_security_and_dashboard(
     assert "rapat-guru.pdf" in guru_doc.headers["content-disposition"]
 
     res_003 = create_surat(
-        "003/TU/2026",
+        sk["id"],
         "2026-12-10",
         "Laporan Internal",
         "Diterbitkan",
@@ -1617,78 +1814,73 @@ def test_tu_role_arsip_surat_security_and_dashboard(
     )
     assert res_003.status_code == 201, res_003.text
     surat_003 = res_003.json()
-    # TU latest includes internal issued letters; teacher latest is only public issued letters.
-    assert client.get("/api/arsip-surat/latest", headers=tu_headers).json()["letter_number"] == "003/TU/2026"
-    assert client.get("/api/arsip-surat/latest", headers=guru_headers).json()["letter_number"] == "002/TU/2026"
+    assert surat_003["letter_number"] == "SK/003/SK/XII/2026"
+    assert client.get("/api/arsip-surat/latest", headers=tu_headers).json()["letter_number"] == surat_003["letter_number"]
+    assert client.get("/api/arsip-surat/latest", headers=guru_headers).json()["letter_number"] == surat_002["letter_number"]
     assert [row["letter_number"] for row in client.get("/api/arsip-surat", headers=guru_headers).json()] == [
-        "002/TU/2026"
+        surat_002["letter_number"]
     ]
     assert client.get(f"/api/arsip-surat/{surat_003['id']}", headers=guru_headers).status_code == 404
-    assert (
-        client.get(
-            f"/api/arsip-surat/{surat_003['id']}/dokumen", headers=guru_headers
-        ).status_code
-        == 404
-    )
+    assert client.get(
+        f"/api/arsip-surat/{surat_003['id']}/dokumen", headers=guru_headers
+    ).status_code == 404
     tu_internal_doc = client.get(
         f"/api/arsip-surat/{surat_003['id']}/dokumen", headers=tu_headers
     )
     assert tu_internal_doc.status_code == 200
     assert tu_internal_doc.content == docx_003
 
-    # Cancelled and unused numbers stay recorded and are never counted as latest issued.
+    # Canceled and unused letters keep permanent numbers and never become latest.
     res_004 = create_surat(
-        "004/TU/2026",
-        "2026-12-15",
-        "Surat Batal",
-        "Dibatalkan",
-        "semua_guru",
+        sk["id"], "2026-12-15", "Surat Batal", "Dibatalkan", "semua_guru"
     )
     assert res_004.status_code == 201, res_004.text
+    surat_004 = res_004.json()
+    assert surat_004["letter_number"] == "SK/004/SK/XII/2026"
     res_005 = create_surat(
-        "005/TU/2026",
-        "2026-12-16",
-        "Nomor Cadangan",
-        "Tidak Terpakai",
-        "semua_guru",
+        und["id"], "2026-12-16", "Nomor Cadangan", "Tidak Terpakai", "semua_guru"
     )
     assert res_005.status_code == 201, res_005.text
     surat_005 = res_005.json()
-    assert client.get("/api/arsip-surat/latest", headers=tu_headers).json()["letter_number"] == "003/TU/2026"
-    assert client.get("/api/arsip-surat/latest", headers=guru_headers).json()["letter_number"] == "002/TU/2026"
+    assert surat_005["letter_number"] == "UND/005/UND/12/26"
+    assert client.get("/api/arsip-surat/latest", headers=tu_headers).json()["letter_number"] == surat_003["letter_number"]
+    assert client.get("/api/arsip-surat/latest", headers=guru_headers).json()["letter_number"] == surat_002["letter_number"]
     assert [row["letter_number"] for row in client.get("/api/arsip-surat", headers=guru_headers).json()] == [
-        "002/TU/2026"
+        surat_002["letter_number"]
     ]
 
-    # Number uniqueness is case/whitespace insensitive and applies to canceled/unused numbers.
-    for duplicate_number in ("004/tu/2026", " 004/TU/2026 ", "005/TU/2026", "001/tu/2026"):
-        dup_res = create_surat(
-            duplicate_number,
-            "2026-12-17",
-            "Duplikat",
-            "Draft",
-            "hanya_tu",
-        )
-        assert dup_res.status_code == 409, (duplicate_number, dup_res.text)
+    # Preview now advances to 006 without reserving it.
+    next_preview = preview_number({"category_id": und["id"], "letter_date": "2026-12-18"})
+    assert next_preview.json() == {"preview": "UND/006/UND/12/26", "sequence": 6}
+    assert preview_number(
+        {"category_id": und["id"], "letter_date": "2026-12-18"}
+    ).json() == next_preview.json()
 
     # Filters for TU and forced visibility for teachers.
-    def list_tu(**params):
-        res = client.get("/api/arsip-surat", params=params, headers=tu_headers)
-        assert res.status_code == 200, res.text
-        return res.json()
-
-    assert {row["letter_number"] for row in list_tu(q="rapat")} == {"001/TU/2026", "002/TU/2026"}
-    assert [row["letter_number"] for row in list_tu(number="003/TU")] == ["003/TU/2026"]
-    assert [row["letter_number"] for row in list_tu(subject="undangan")] == ["001/TU/2026"]
+    assert {row["letter_number"] for row in list_tu(q="rapat")} == {
+        surat_001["letter_number"],
+        surat_002["letter_number"],
+    }
+    assert [row["letter_number"] for row in list_tu(number="003/SK")] == [surat_003["letter_number"]]
+    assert [row["letter_number"] for row in list_tu(subject="undangan")] == [surat_001["letter_number"]]
+    assert [row["letter_number"] for row in list_tu(category_id=sk["id"])] == [
+        surat_004["letter_number"],
+        surat_003["letter_number"],
+        surat_001["letter_number"],
+    ]
+    assert [row["letter_number"] for row in list_tu(category_id=und["id"])] == [
+        surat_005["letter_number"],
+        surat_002["letter_number"],
+    ]
     assert len(list_tu(year=2026)) == 5
     assert len(list_tu(year=2025)) == 0
     assert {
         row["letter_number"] for row in list_tu(date_from="2026-12-05", date_to="2026-12-10")
-    } == {"002/TU/2026", "003/TU/2026"}
-    assert [row["letter_number"] for row in list_tu(status="Draft")] == ["001/TU/2026"]
-    assert [row["letter_number"] for row in list_tu(status="Dibatalkan")] == ["004/TU/2026"]
+    } == {surat_002["letter_number"], surat_003["letter_number"]}
+    assert [row["letter_number"] for row in list_tu(status="Draft")] == [surat_001["letter_number"]]
+    assert [row["letter_number"] for row in list_tu(status="Dibatalkan")] == [surat_004["letter_number"]]
     assert [row["letter_number"] for row in list_tu(document_access="hanya_tu")] == [
-        "003/TU/2026"
+        surat_003["letter_number"]
     ]
     assert len(list_tu(limit=1)) == 1
     assert client.get(
@@ -1697,6 +1889,9 @@ def test_tu_role_arsip_surat_security_and_dashboard(
     assert client.get("/api/arsip-surat?year=2025", headers=guru_headers).json() == []
     assert client.get("/api/arsip-surat?status=Draft", headers=guru_headers).json() == []
     assert client.get("/api/arsip-surat?q=internal", headers=guru_headers).json() == []
+    assert client.get(
+        f"/api/arsip-surat?category_id={und['id']}", headers=guru_headers
+    ).json() == client.get("/api/arsip-surat", headers=guru_headers).json()
 
     # TU dashboard summary counts.
     dashboard = client.get("/api/tu/dashboard", headers=tu_headers)
@@ -1707,7 +1902,7 @@ def test_tu_role_arsip_surat_security_and_dashboard(
     assert dash["letters"]["draft"] == 1
     assert dash["letters"]["cancelled"] == 1
     assert dash["letters"]["unused"] == 1
-    assert dash["letters"]["latest_published"]["letter_number"] == "003/TU/2026"
+    assert dash["letters"]["latest_published"]["letter_number"] == surat_003["letter_number"]
     assert dash["sarpras"]["total"] == 1
     assert dash["sarpras"]["submitted"] == 1
 
@@ -1721,11 +1916,12 @@ def test_tu_role_arsip_surat_security_and_dashboard(
     assert publish_001.json()["status"] == "Diterbitkan"
     assert publish_001.json()["letter_date"] == "2026-12-20"
     assert publish_001.json()["issued_at"] is not None
-    assert client.get("/api/arsip-surat/latest", headers=tu_headers).json()["letter_number"] == "001/TU/2026"
-    assert client.get("/api/arsip-surat/latest", headers=guru_headers).json()["letter_number"] == "001/TU/2026"
+    assert publish_001.json()["letter_number"] == surat_001["letter_number"]
+    assert client.get("/api/arsip-surat/latest", headers=tu_headers).json()["letter_number"] == surat_001["letter_number"]
+    assert client.get("/api/arsip-surat/latest", headers=guru_headers).json()["letter_number"] == surat_001["letter_number"]
     assert {
         row["letter_number"] for row in client.get("/api/arsip-surat", headers=guru_headers).json()
-    } == {"001/TU/2026", "002/TU/2026"}
+    } == {surat_001["letter_number"], surat_002["letter_number"]}
 
     cancel_001 = client.patch(
         f"/api/arsip-surat/{surat_001['id']}",
@@ -1734,49 +1930,51 @@ def test_tu_role_arsip_surat_security_and_dashboard(
     )
     assert cancel_001.status_code == 200, cancel_001.text
     assert cancel_001.json()["status"] == "Dibatalkan"
-    assert client.get("/api/arsip-surat/latest", headers=tu_headers).json()["letter_number"] == "003/TU/2026"
-    assert client.get("/api/arsip-surat/latest", headers=guru_headers).json()["letter_number"] == "002/TU/2026"
+    assert client.get("/api/arsip-surat/latest", headers=tu_headers).json()["letter_number"] == surat_003["letter_number"]
+    assert client.get("/api/arsip-surat/latest", headers=guru_headers).json()["letter_number"] == surat_002["letter_number"]
     assert [row["letter_number"] for row in client.get("/api/arsip-surat", headers=guru_headers).json()] == [
-        "002/TU/2026"
+        surat_002["letter_number"]
     ]
 
-    # Stored numbers are immutable: editing cannot release a canceled/unused number.
-    for surat_id in (surat_001["id"], res_004.json()["id"], surat_005["id"]):
+    # Stored number/category are immutable: editing cannot release or renumber canceled/unused letters.
+    for surat in (surat_001, surat_004, surat_005):
         renumber_res = client.patch(
-            f"/api/arsip-surat/{surat_id}",
+            f"/api/arsip-surat/{surat['id']}",
             data={"letter_number": "099/TU/2026"},
             headers=tu_headers,
         )
         assert renumber_res.status_code == 422, renumber_res.text
+        recategorize_res = client.patch(
+            f"/api/arsip-surat/{surat['id']}",
+            data={"category_id": und["id"] if surat["category_id"] == sk["id"] else sk["id"]},
+            headers=tu_headers,
+        )
+        assert recategorize_res.status_code == 422, recategorize_res.text
     assert len(list_tu(number="099/TU/2026")) == 0
-    assert {row["letter_number"] for row in list_tu(number="004/TU/2026")} == {
-        "004/TU/2026"
+    assert {row["letter_number"] for row in list_tu(number="004/SK")} == {
+        surat_004["letter_number"]
     }
-    assert {row["letter_number"] for row in list_tu(number="005/TU/2026")} == {
-        "005/TU/2026"
+    assert {row["letter_number"] for row in list_tu(number="005/UND")} == {
+        surat_005["letter_number"]
     }
 
     # A letter without a document cannot be promoted to Diterbitkan.
-    for surat_id in (res_004.json()["id"], surat_005["id"]):
+    for surat in (surat_004, surat_005):
         no_doc_publish = client.patch(
-            f"/api/arsip-surat/{surat_id}",
+            f"/api/arsip-surat/{surat['id']}",
             data={"status": "Diterbitkan"},
             headers=tu_headers,
         )
         assert no_doc_publish.status_code == 422, no_doc_publish.text
     missing_doc_create = create_surat(
-        "006/TU/2026",
-        "2026-12-21",
-        "Tanpa Dokumen",
-        "Diterbitkan",
-        "semua_guru",
+        sk["id"], "2026-12-21", "Tanpa Dokumen", "Diterbitkan", "semua_guru"
     )
     assert missing_doc_create.status_code == 422
-    assert list_tu(number="006/TU/2026") == []
+    assert len(list_tu()) == 5
 
-    # File validation: extension, magic bytes, and size limit.
+    # File validation failures never consume a sequence number.
     invalid_ext = create_surat(
-        "007/TU/2026",
+        sk["id"],
         "2026-12-21",
         "Ekstensi Salah",
         "Draft",
@@ -1787,7 +1985,7 @@ def test_tu_role_arsip_surat_security_and_dashboard(
     )
     assert invalid_ext.status_code == 422
     fake_pdf = create_surat(
-        "007/TU/2026",
+        sk["id"],
         "2026-12-21",
         "Isi Palsu",
         "Draft",
@@ -1797,13 +1995,11 @@ def test_tu_role_arsip_surat_security_and_dashboard(
         mime="application/pdf",
     )
     assert fake_pdf.status_code == 422
-    assert list_tu(number="007/TU/2026") == []
-
     monkeypatch.setenv("ARSIP_MAX_DOCUMENT_MB", "1")
     get_settings.cache_clear()
     try:
         oversized = create_surat(
-            "008/TU/2026",
+            sk["id"],
             "2026-12-21",
             "Terlalu Besar",
             "Draft",
@@ -1816,9 +2012,12 @@ def test_tu_role_arsip_surat_security_and_dashboard(
     finally:
         monkeypatch.delenv("ARSIP_MAX_DOCUMENT_MB", raising=False)
         get_settings.cache_clear()
-    assert list_tu(number="008/TU/2026") == []
+    assert len(list_tu()) == 5
+    assert preview_number(
+        {"category_id": und["id"], "letter_date": "2026-12-21"}
+    ).json()["sequence"] == 6
 
-    # Replacing a document updates the accessible content and removes the old file.
+    # Replacing a document updates accessible content and removes the old file.
     replacement = b"%PDF-1.7\nIsi surat 002 revisi"
     replace_res = client.patch(
         f"/api/arsip-surat/{surat_002['id']}",
@@ -1829,6 +2028,7 @@ def test_tu_role_arsip_surat_security_and_dashboard(
     assert replace_res.status_code == 200, replace_res.text
     replaced = replace_res.json()
     assert replaced["subject"] == "Rapat Guru Revisi"
+    assert replaced["letter_number"] == surat_002["letter_number"]
     assert replaced["document_original_name"] == "rapat-revisi.pdf"
     replaced_doc = client.get(
         f"/api/arsip-surat/{surat_002['id']}/dokumen", headers=guru_headers
@@ -1836,7 +2036,7 @@ def test_tu_role_arsip_surat_security_and_dashboard(
     assert replaced_doc.status_code == 200
     assert replaced_doc.content == replacement
     stored_files = [p for p in arsip_storage.iterdir() if p.is_file()]
-    assert len(stored_files) == 3  # 001 canceled, 002 replaced, 003 internal
+    assert len(stored_files) == 3
 
     # Switching access to TU-only immediately hides metadata/document from teachers.
     hide_002 = client.patch(
@@ -1847,18 +2047,12 @@ def test_tu_role_arsip_surat_security_and_dashboard(
     assert hide_002.status_code == 200, hide_002.text
     assert client.get("/api/arsip-surat/latest", headers=guru_headers).json() is None
     assert client.get("/api/arsip-surat", headers=guru_headers).json() == []
-    assert (
-        client.get(f"/api/arsip-surat/{surat_002['id']}", headers=guru_headers).status_code
-        == 404
-    )
-    assert (
-        client.get(
-            f"/api/arsip-surat/{surat_002['id']}/dokumen", headers=guru_headers
-        ).status_code
-        == 404
-    )
-
-    # Teachers can never mutate archives.
+    assert client.get(
+        f"/api/arsip-surat/{surat_002['id']}", headers=guru_headers
+    ).status_code == 404
+    assert client.get(
+        f"/api/arsip-surat/{surat_002['id']}/dokumen", headers=guru_headers
+    ).status_code == 404
     guru_patch = client.patch(
         f"/api/arsip-surat/{surat_002['id']}",
         data={"subject": "Diubah Guru"},
@@ -1866,9 +2060,192 @@ def test_tu_role_arsip_surat_security_and_dashboard(
     )
     assert guru_patch.status_code == 403
 
+    # Category edits and deactivation never rewrite old numbers; they apply to new saves only.
+    und_updated = client.patch(
+        f"/api/arsip-surat/categories/{und['id']}",
+        json={
+            "name": "Undangan Resmi",
+            "number_format": "UND/{nomor:4}/{bulan_romawi}/{tahun}",
+        },
+        headers=tu_headers,
+    )
+    assert und_updated.status_code == 200, und_updated.text
+    assert und_updated.json()["name"] == "Undangan Resmi"
+    old_002 = client.get(f"/api/arsip-surat/{surat_002['id']}", headers=tu_headers).json()
+    assert old_002["letter_number"] == "UND/002/UND/12/26"
+    assert old_002["category_name"] == "Undangan Resmi"
+    assert old_002["category_code"] == "UND"
+    assert preview_number(
+        {"category_id": und["id"], "letter_date": "2026-12-22"}
+    ).json() == {"preview": "UND/0006/XII/2026", "sequence": 6}
+
+    res_006 = create_surat(
+        und["id"], "2026-12-22", "Format Baru", "Draft", "hanya_tu"
+    )
+    assert res_006.status_code == 201, res_006.text
+    surat_006 = res_006.json()
+    assert surat_006["letter_number"] == "UND/0006/XII/2026"
+    assert surat_006["category_name"] == "Undangan Resmi"
+    assert client.get(
+        f"/api/arsip-surat/{surat_002['id']}", headers=tu_headers
+    ).json()["letter_number"] == "UND/002/UND/12/26"
+
+    sk_code_updated = client.patch(
+        f"/api/arsip-surat/categories/{sk['id']}",
+        json={"code": "SR"},
+        headers=tu_headers,
+    )
+    assert sk_code_updated.status_code == 200, sk_code_updated.text
+    old_003 = client.get(f"/api/arsip-surat/{surat_003['id']}", headers=tu_headers).json()
+    assert old_003["letter_number"] == "SK/003/SK/XII/2026"
+    assert old_003["category_code"] == "SR"
+    assert preview_number(
+        {"category_id": sk["id"], "letter_date": "2027-01-05"}
+    ).json() == {"preview": "SK/007/SR/I/2027", "sequence": 7}
+    duplicate_after_rename = client.patch(
+        f"/api/arsip-surat/categories/{und['id']}",
+        json={"code": "sr"},
+        headers=tu_headers,
+    )
+    assert duplicate_after_rename.status_code == 409, duplicate_after_rename.text
+
+    deactivate_und = client.patch(
+        f"/api/arsip-surat/categories/{und['id']}",
+        json={"active": False},
+        headers=tu_headers,
+    )
+    assert deactivate_und.status_code == 200, deactivate_und.text
+    assert preview_number(
+        {"category_id": und["id"], "letter_date": "2026-12-23"}
+    ).status_code == 422
+    assert create_surat(
+        und["id"], "2026-12-23", "Kategori Nonaktif", "Draft", "hanya_tu"
+    ).status_code == 422
+    assert preview_number(
+        {"category_id": sk["id"], "letter_date": "2027-01-05"}
+    ).json()["sequence"] == 7
+    assert client.get(
+        f"/api/arsip-surat/{surat_006['id']}", headers=tu_headers
+    ).json()["letter_number"] == "UND/0006/XII/2026"
+    assert client.delete(
+        f"/api/arsip-surat/categories/{und['id']}", headers=tu_headers
+    ).status_code == 409
+
+    temp_del_res = create_category("Hapus Saya", "DEL", "DEL/{nomor}")
+    assert temp_del_res.status_code == 201, temp_del_res.text
+    temp_del = temp_del_res.json()
+    assert client.delete(
+        f"/api/arsip-surat/categories/{temp_del['id']}", headers=tu_headers
+    ).status_code == 204
+    assert client.get(
+        f"/api/arsip-surat/categories/{temp_del['id']}", headers=tu_headers
+    ).status_code == 404
+
     # No authentication: protected routes reject before any data is exposed.
     client.cookies.clear()
     assert client.get("/api/arsip-surat").status_code == 401
     assert client.get("/api/arsip-surat/latest").status_code == 401
     assert client.get(f"/api/arsip-surat/{surat_002['id']}/dokumen").status_code == 401
     assert client.post("/api/arsip-surat", data={}).status_code == 401
+    assert client.get("/api/arsip-surat/categories").status_code == 401
+    assert client.post("/api/arsip-surat/number-preview", json={}).status_code == 401
+    assert client.delete(
+        f"/api/arsip-surat/categories/{sk['id']}"
+    ).status_code == 401
+
+
+def test_concurrent_letter_numbering_is_global_and_unique(client: TestClient, db_engine):
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import date, datetime, timezone
+    import uuid
+    from threading import Barrier
+
+    from sqlalchemy.orm import sessionmaker
+
+    from app.modules.arsip_surat.models import ArsipCategory, ArsipSurat, ArsipSuratCounter
+    from app.modules.arsip_surat.numbering import reserve_next_number
+
+    admin_headers = _login(client, "admin", "admin123")
+    assert client.post(
+        "/api/auth/users",
+        json={
+            "name": "TU Concurrency",
+            "username": "tukonkuren",
+            "password": "tu12345",
+            "role": "tu",
+        },
+        headers=admin_headers,
+    ).status_code == 201
+    tu_headers = _login(client, "tukonkuren", "tu12345")
+    category_res = client.post(
+        "/api/arsip-surat/categories",
+        json={
+            "name": "Kategori Konkuren",
+            "code": "KON",
+            "number_format": "KON/{nomor:3}/{kode}",
+            "active": True,
+        },
+        headers=tu_headers,
+    )
+    assert category_res.status_code == 201, category_res.text
+    category = category_res.json()
+
+    SessionLocal = sessionmaker(bind=db_engine, autocommit=False, autoflush=False)
+    with SessionLocal() as db:
+        category_row = db.get(ArsipCategory, uuid.UUID(category["id"]))
+        assert category_row is not None and category_row.created_by_id
+        user_id = category_row.created_by_id
+        category_id = category_row.id
+        format_value = category_row.number_format
+        code = category_row.code
+
+    worker_count = 8
+    barrier = Barrier(worker_count)
+
+    def allocate_one(index: int) -> str:
+        with SessionLocal() as db:
+            barrier.wait()
+            sequence, rendered = reserve_next_number(
+                db,
+                number_format=format_value,
+                code=code,
+                letter_date=date(2026, 12, 1),
+            )
+            now = datetime.now(timezone.utc)
+            db.add(
+                ArsipSurat(
+                    id=uuid.uuid4(),
+                    letter_number=rendered,
+                    number_normalized=rendered.strip().lower(),
+                    category_id=category_id,
+                    letter_date=date(2026, 12, 1),
+                    subject=f"Konkuren {index}",
+                    status="Draft",
+                    document_access="hanya_tu",
+                    created_by_id=user_id,
+                    updated_by_id=user_id,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            db.commit()
+            return rendered
+
+    with ThreadPoolExecutor(max_workers=worker_count) as pool:
+        results = list(pool.map(allocate_one, range(worker_count)))
+
+    expected = [f"KON/{number:03d}/KON" for number in range(1, worker_count + 1)]
+    assert sorted(results) == expected
+    with SessionLocal() as db:
+        counter = db.get(ArsipSuratCounter, "GLOBAL")
+        assert counter is not None and counter.last_number == worker_count
+        count = db.query(ArsipSurat).count()
+        assert count == worker_count
+
+    preview_res = client.post(
+        "/api/arsip-surat/number-preview",
+        json={"category_id": category["id"], "letter_date": "2026-12-02"},
+        headers=tu_headers,
+    )
+    assert preview_res.status_code == 200, preview_res.text
+    assert preview_res.json() == {"preview": "KON/009/KON", "sequence": 9}

@@ -1,7 +1,17 @@
 import uuid
 from datetime import UTC, date, datetime
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Response,
+    UploadFile,
+    status,
+)
 from fastapi.responses import FileResponse
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
@@ -9,16 +19,30 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.deps import require_roles
-from app.modules.arsip_surat.models import ArsipSurat
+from app.modules.arsip_surat.models import ArsipCategory, ArsipSurat
+from app.modules.arsip_surat.numbering import (
+    NumberingError,
+    preview_next_number,
+    reserve_next_number,
+    validate_category_code,
+    validate_category_name,
+    validate_number_format,
+)
 from app.modules.arsip_surat.schemas import (
+    ArsipCategoryCreate,
+    ArsipCategoryOut,
+    ArsipCategoryUpdate,
     ArsipStatus,
     ArsipSuratOut,
     DocumentAccess,
+    NumberPreviewOut,
+    NumberPreviewRequest,
 )
 from app.modules.arsip_surat.service import (
     get_latest_published,
     normalize_letter_number,
     to_arsip_out,
+    to_category_out,
 )
 from app.modules.arsip_surat.storage import (
     DocumentValidationError,
@@ -32,6 +56,10 @@ router = APIRouter(prefix="/arsip-surat", tags=["arsip-surat"])
 
 
 def _raise_document_error(exc: DocumentValidationError):
+    raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+
+def _raise_numbering_error(exc: NumberingError):
     raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
 
@@ -69,27 +97,231 @@ def _get_accessible_surat(
     return surat
 
 
-def _like_filter(column, value: str):
-    return func.lower(column).like(f"%{value.strip().lower()}%")
+def _get_category_or_404(db: Session, category_id: uuid.UUID) -> ArsipCategory:
+    category = db.get(ArsipCategory, category_id)
+    if not category:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Kategori surat tidak ditemukan."
+        )
+    return category
 
 
-def _ensure_unique_number(
+def _get_active_category_for_letter(
+    db: Session, category_id: uuid.UUID
+) -> ArsipCategory:
+    category = db.scalar(
+        select(ArsipCategory)
+        .where(ArsipCategory.id == category_id)
+        .with_for_update()
+    )
+    if not category:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Kategori surat tidak ditemukan."
+        )
+    if not category.active:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Kategori surat tidak aktif sehingga tidak dapat dipakai untuk surat baru.",
+        )
+    return category
+
+
+def _ensure_category_code_unique(
     db: Session,
-    normalized_number: str,
+    code_normalized: str,
     *,
     exclude_id: uuid.UUID | None = None,
 ) -> None:
-    stmt = select(ArsipSurat.id).where(ArsipSurat.number_normalized == normalized_number)
+    stmt = select(ArsipCategory.id).where(
+        ArsipCategory.code_normalized == code_normalized
+    )
     if exclude_id is not None:
-        stmt = stmt.where(ArsipSurat.id != exclude_id)
+        stmt = stmt.where(ArsipCategory.id != exclude_id)
     if db.scalar(stmt):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=(
-                "Nomor surat sudah tercatat, termasuk pada arsip yang dibatalkan atau tidak "
-                "terpakai. Nomor tidak boleh digunakan ulang."
-            ),
+            detail="Kode kategori surat sudah digunakan. Gunakan kode lain.",
         )
+
+
+@router.get("/categories", response_model=list[ArsipCategoryOut])
+def list_categories(
+    q: str | None = Query(default=None),
+    active_filter: bool | None = Query(default=None, alias="active"),
+    _: User = Depends(require_roles("tu")),
+    db: Session = Depends(get_db),
+):
+    stmt = select(ArsipCategory).order_by(
+        ArsipCategory.active.desc(), ArsipCategory.code.asc(), ArsipCategory.name.asc()
+    )
+    if active_filter is not None:
+        stmt = stmt.where(ArsipCategory.active.is_(active_filter))
+    if q and q.strip():
+        pattern = f"%{q.strip().lower()}%"
+        stmt = stmt.where(
+            or_(
+                func.lower(ArsipCategory.name).like(pattern),
+                func.lower(ArsipCategory.code).like(pattern),
+            )
+        )
+    rows = list(db.scalars(stmt).all())
+    return [to_category_out(category) for category in rows]
+
+
+@router.post(
+    "/categories", response_model=ArsipCategoryOut, status_code=status.HTTP_201_CREATED
+)
+def create_category(
+    payload: ArsipCategoryCreate,
+    current_user: User = Depends(require_roles("tu")),
+    db: Session = Depends(get_db),
+):
+    try:
+        name = validate_category_name(payload.name)
+        code, code_normalized = validate_category_code(payload.code)
+        number_format = validate_number_format(payload.number_format)
+    except NumberingError as exc:
+        _raise_numbering_error(exc)
+    _ensure_category_code_unique(db, code_normalized)
+
+    now = datetime.now(UTC)
+    category = ArsipCategory(
+        id=uuid.uuid4(),
+        name=name,
+        code=code,
+        code_normalized=code_normalized,
+        number_format=number_format,
+        active=payload.active,
+        created_by_id=current_user.id,
+        updated_by_id=current_user.id,
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(category)
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Kode kategori surat sudah digunakan. Gunakan kode lain.",
+        ) from exc
+    db.refresh(category)
+    return to_category_out(category)
+
+
+@router.get("/categories/{category_id}", response_model=ArsipCategoryOut)
+def get_category(
+    category_id: uuid.UUID,
+    _: User = Depends(require_roles("tu")),
+    db: Session = Depends(get_db),
+):
+    return to_category_out(_get_category_or_404(db, category_id))
+
+
+@router.patch("/categories/{category_id}", response_model=ArsipCategoryOut)
+def update_category(
+    category_id: uuid.UUID,
+    payload: ArsipCategoryUpdate,
+    current_user: User = Depends(require_roles("tu")),
+    db: Session = Depends(get_db),
+):
+    category = _get_category_or_404(db, category_id)
+    try:
+        if payload.name is not None:
+            category.name = validate_category_name(payload.name)
+        if payload.code is not None:
+            code, code_normalized = validate_category_code(payload.code)
+            if code_normalized != category.code_normalized:
+                _ensure_category_code_unique(db, code_normalized, exclude_id=category.id)
+            category.code = code
+            category.code_normalized = code_normalized
+        if payload.number_format is not None:
+            category.number_format = validate_number_format(payload.number_format)
+    except NumberingError as exc:
+        _raise_numbering_error(exc)
+
+    if payload.active is not None:
+        category.active = payload.active
+    now = datetime.now(UTC)
+    category.updated_by_id = current_user.id
+    category.updated_at = now
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Kode kategori surat sudah digunakan. Gunakan kode lain.",
+        ) from exc
+    db.refresh(category)
+    return to_category_out(category)
+
+
+@router.delete(
+    "/categories/{category_id}", status_code=status.HTTP_204_NO_CONTENT
+)
+def delete_category(
+    category_id: uuid.UUID,
+    _: User = Depends(require_roles("tu")),
+    db: Session = Depends(get_db),
+):
+    category = _get_category_or_404(db, category_id)
+    used = db.scalar(
+        select(ArsipSurat.id)
+        .where(ArsipSurat.category_id == category.id)
+        .limit(1)
+    )
+    if used is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Kategori sudah dipakai arsip surat. Nonaktifkan kategori agar riwayat tetap utuh.",
+        )
+    db.delete(category)
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Kategori sudah dipakai arsip surat. Nonaktifkan kategori agar riwayat tetap utuh.",
+        ) from exc
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/number-preview", response_model=NumberPreviewOut)
+def preview_number(
+    payload: NumberPreviewRequest,
+    _: User = Depends(require_roles("tu")),
+    db: Session = Depends(get_db),
+):
+    try:
+        if payload.category_id is not None:
+            category = _get_category_or_404(db, payload.category_id)
+            if not category.active:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="Kategori surat tidak aktif sehingga tidak dapat dipakai untuk surat baru.",
+                )
+            code = category.code
+            number_format = category.number_format
+        else:
+            if payload.code is None or payload.number_format is None:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="Sertakan category_id atau code dan number_format untuk pratinjau.",
+                )
+            code, _ = validate_category_code(payload.code)
+            number_format = validate_number_format(payload.number_format)
+        sequence, rendered = preview_next_number(
+            db,
+            number_format=number_format,
+            code=code,
+            letter_date=payload.letter_date,
+        )
+    except NumberingError as exc:
+        _raise_numbering_error(exc)
+    return NumberPreviewOut(preview=rendered, sequence=sequence)
 
 
 @router.get("", response_model=list[ArsipSuratOut])
@@ -97,6 +329,7 @@ def list_arsip_surat(
     q: str | None = Query(default=None),
     number: str | None = Query(default=None),
     subject: str | None = Query(default=None),
+    category_id: uuid.UUID | None = Query(default=None),
     year: int | None = Query(default=None, ge=1900, le=2100),
     date_from: date | None = Query(default=None),
     date_to: date | None = Query(default=None),
@@ -128,6 +361,8 @@ def list_arsip_surat(
         stmt = stmt.where(ArsipSurat.status == status_filter)
     if document_access:
         stmt = stmt.where(ArsipSurat.document_access == document_access)
+    if category_id is not None:
+        stmt = stmt.where(ArsipSurat.category_id == category_id)
     if current_user.role == "pengguna":
         stmt = stmt.where(
             ArsipSurat.status == "Diterbitkan",
@@ -143,9 +378,13 @@ def list_arsip_surat(
             )
         )
     if number and number.strip():
-        stmt = stmt.where(_like_filter(ArsipSurat.letter_number, number))
+        stmt = stmt.where(
+            func.lower(ArsipSurat.letter_number).like(f"%{number.strip().lower()}%")
+        )
     if subject and subject.strip():
-        stmt = stmt.where(_like_filter(ArsipSurat.subject, subject))
+        stmt = stmt.where(
+            func.lower(ArsipSurat.subject).like(f"%{subject.strip().lower()}%")
+        )
     if year is not None:
         stmt = stmt.where(
             ArsipSurat.letter_date >= date(year, 1, 1),
@@ -173,22 +412,24 @@ def latest_arsip_surat(
 
 @router.post("", response_model=ArsipSuratOut, status_code=status.HTTP_201_CREATED)
 async def create_arsip_surat(
-    letter_number: str = Form(...),
+    category_id: uuid.UUID = Form(...),
     letter_date: date = Form(...),
     subject: str = Form(...),
     status_value: ArsipStatus = Form(default="Draft", alias="status"),
     document_access: DocumentAccess = Form(default="hanya_tu"),
     document: UploadFile | None = File(default=None),
+    manual_letter_number: str | None = Form(default=None, alias="letter_number"),
     current_user: User = Depends(require_roles("tu")),
     db: Session = Depends(get_db),
 ):
-    """TU records a letter archive. Numbers are entered manually and are never reused."""
-    clean_number = " ".join(letter_number.strip().split())
-    clean_number = _clean_required_text(clean_number, "Nomor surat", 120)
+    """TU records an archive; category format generates the final global number at save."""
+    if manual_letter_number is not None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Nomor surat dibuat otomatis dari kategori dan format penomoran.",
+        )
+    category = _get_active_category_for_letter(db, category_id)
     clean_subject = _clean_required_text(subject, "Perihal surat", 500)
-    normalized = normalize_letter_number(clean_number)
-    _ensure_unique_number(db, normalized)
-
     if status_value == "Diterbitkan" and document is None:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -202,11 +443,26 @@ async def create_arsip_surat(
         except DocumentValidationError as exc:
             _raise_document_error(exc)
 
+    try:
+        _, letter_number = reserve_next_number(
+            db,
+            number_format=category.number_format,
+            code=category.code,
+            letter_date=letter_date,
+        )
+    except NumberingError as exc:
+        if stored:
+            delete_document(stored.storage_name)
+        _raise_numbering_error(exc)
+
+    normalized = normalize_letter_number(letter_number)
     now = datetime.now(UTC)
     surat = ArsipSurat(
         id=uuid.uuid4(),
-        letter_number=clean_number,
+        letter_number=letter_number,
         number_normalized=normalized,
+        category_id=category.id,
+        category=category,
         letter_date=letter_date,
         subject=clean_subject,
         status=status_value,
@@ -230,7 +486,7 @@ async def create_arsip_surat(
             delete_document(stored.storage_name)
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Nomor surat sudah tercatat dan tidak boleh digunakan ulang.",
+            detail="Nomor surat yang dihasilkan sudah digunakan. Silakan coba simpan ulang.",
         ) from exc
     db.refresh(surat)
     return to_arsip_out(surat)
@@ -249,32 +505,23 @@ def get_arsip_surat(
 @router.patch("/{surat_id}", response_model=ArsipSuratOut)
 async def update_arsip_surat(
     surat_id: uuid.UUID,
-    letter_number: str | None = Form(default=None),
     letter_date: date | None = Form(default=None),
     subject: str | None = Form(default=None),
     status_value: ArsipStatus | None = Form(default=None, alias="status"),
     document_access: DocumentAccess | None = Form(default=None),
     document: UploadFile | None = File(default=None),
+    manual_letter_number: str | None = Form(default=None, alias="letter_number"),
+    next_category_id: uuid.UUID | None = Form(default=None, alias="category_id"),
     current_user: User = Depends(require_roles("tu")),
     db: Session = Depends(get_db),
 ):
-    """TU updates archive metadata/document. Archived rows are retained; no delete/reuse."""
+    """TU updates archive metadata/document. Number/category are immutable after save."""
+    if manual_letter_number is not None or next_category_id is not None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Nomor dan kategori surat tidak dapat diubah setelah surat disimpan.",
+        )
     surat = _get_accessible_surat(db, surat_id, current_user)
-
-    clean_number = surat.letter_number
-    normalized = surat.number_normalized
-    if letter_number is not None:
-        clean_number = " ".join(letter_number.strip().split())
-        clean_number = _clean_required_text(clean_number, "Nomor surat", 120)
-        normalized = normalize_letter_number(clean_number)
-        if normalized != surat.number_normalized:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=(
-                    "Nomor surat tidak dapat diubah setelah arsip disimpan. Nomor yang "
-                    "sudah tercatat tidak dapat digunakan ulang."
-                ),
-            )
 
     clean_subject = surat.subject
     if subject is not None:
@@ -297,8 +544,6 @@ async def update_arsip_surat(
 
     old_storage_name = surat.document_storage_name
     now = datetime.now(UTC)
-    surat.letter_number = clean_number
-    surat.number_normalized = normalized
     if letter_date is not None:
         surat.letter_date = letter_date
     surat.subject = clean_subject
@@ -308,6 +553,8 @@ async def update_arsip_surat(
         ):
             surat.issued_at = now
         surat.status = status_value
+    elif surat.status == "Diterbitkan" and surat.issued_at is None:
+        surat.issued_at = now
     if document_access is not None:
         surat.document_access = document_access
     if stored is not None:
@@ -326,7 +573,7 @@ async def update_arsip_surat(
             delete_document(stored.storage_name)
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Nomor surat sudah tercatat dan tidak boleh digunakan ulang.",
+            detail="Data arsip surat gagal disimpan karena konflik data.",
         ) from exc
 
     if stored is not None and old_storage_name and old_storage_name != stored.storage_name:
