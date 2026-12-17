@@ -1,6 +1,6 @@
 """Add per-jenjang numbering settings and letter classification/jenjang fields.
 
-Revision ID: 0014_arsip_jenjang_classification
+Revision ID: 0014_arsip_jenjang_classif
 Revises: 0013_arsip_categories_numbering
 Create Date: 2026-12-17 18:00:00
 """
@@ -10,7 +10,7 @@ from alembic import op
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 
-revision: str = "0014_arsip_jenjang_classification"
+revision: str = "0014_arsip_jenjang_classif"
 down_revision: Union[str, None] = "0013_arsip_categories_numbering"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
