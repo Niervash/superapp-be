@@ -19,7 +19,24 @@ from app.modules.auth.models import User
 
 ARSIP_STATUSES = ("Draft", "Diterbitkan", "Dibatalkan", "Tidak Terpakai")
 ARSIP_ACCESS_OPTIONS = ("semua_guru", "hanya_tu")
-GLOBAL_NUMBER_SCOPE = "GLOBAL"
+ARSIP_JENJANG_OPTIONS = ("SD", "SMP", "SMA")
+ARSIP_CLASSIFICATIONS = {
+    "A": "Eksternal",
+    "B": "Internal",
+    "C": "Sesama",
+}
+DEFAULT_NUMBER_FORMAT = (
+    "{nomor:3}/{kode_sekolah}-{jenjang}.{lokasi}/{kode_kategori}/{bulan_romawi}/{tahun}"
+)
+JENJANG_DEFAULTS = {
+    "SD": {"jenjang_code": "SD", "school_code": "", "location": ""},
+    "SMP": {"jenjang_code": "SMP", "school_code": "GGS", "location": "Palu"},
+    "SMA": {"jenjang_code": "SMA", "school_code": "", "location": ""},
+}
+
+
+def jenjang_counter_scope(jenjang: str) -> str:
+    return f"JENJANG:{jenjang}"
 
 
 class ArsipCategory(Base):
@@ -33,7 +50,7 @@ class ArsipCategory(Base):
     code_normalized: Mapped[str] = mapped_column(
         String(30), unique=True, index=True, nullable=False
     )
-    number_format: Mapped[str] = mapped_column(String(120), nullable=False)
+    number_format: Mapped[str] = mapped_column(String(120), nullable=False, default="")
     active: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=True, server_default=true()
     )
@@ -62,8 +79,36 @@ class ArsipCategory(Base):
     updated_by: Mapped[User] = relationship("User", foreign_keys=[updated_by_id])
 
 
+class ArsipJenjangSetting(Base):
+    """TU-managed numbering profile and template per education level."""
+
+    __tablename__ = "arsip_surat_jenjang_settings"
+
+    jenjang: Mapped[str] = mapped_column(String(10), primary_key=True)
+    jenjang_code: Mapped[str] = mapped_column(String(30), nullable=False, default="")
+    school_code: Mapped[str] = mapped_column(String(50), nullable=False, default="")
+    location: Mapped[str] = mapped_column(String(100), nullable=False, default="")
+    number_format: Mapped[str] = mapped_column(String(120), nullable=False, default="")
+    updated_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(UTC),
+        onupdate=lambda: datetime.now(UTC),
+    )
+
+    updated_by: Mapped[User | None] = relationship("User", foreign_keys=[updated_by_id])
+
+
 class ArsipSuratCounter(Base):
-    """Atomic global sequence counter for automatically generated letter numbers."""
+    """Atomic per-jenjang sequence counter for automatically generated letter numbers."""
 
     __tablename__ = "arsip_surat_counters"
 
@@ -92,6 +137,14 @@ class ArsipSurat(Base):
             "document_access IN ('semua_guru', 'hanya_tu')",
             name="ck_arsip_surat_access",
         ),
+        CheckConstraint(
+            "jenjang IS NULL OR jenjang IN ('SD', 'SMP', 'SMA')",
+            name="ck_arsip_surat_jenjang",
+        ),
+        CheckConstraint(
+            "classification IS NULL OR classification IN ('A', 'B', 'C')",
+            name="ck_arsip_surat_classification",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -103,6 +156,8 @@ class ArsipSurat(Base):
         nullable=True,
         index=True,
     )
+    jenjang: Mapped[str | None] = mapped_column(String(10), nullable=True, index=True)
+    classification: Mapped[str | None] = mapped_column(String(1), nullable=True, index=True)
     letter_date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
     subject: Mapped[str] = mapped_column(String(500), nullable=False)
     status: Mapped[str] = mapped_column(String(30), nullable=False, default="Draft", index=True)

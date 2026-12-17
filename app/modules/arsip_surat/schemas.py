@@ -6,6 +6,8 @@ from pydantic import BaseModel
 
 ArsipStatus = Literal["Draft", "Diterbitkan", "Dibatalkan", "Tidak Terpakai"]
 DocumentAccess = Literal["semua_guru", "hanya_tu"]
+Jenjang = Literal["SD", "SMP", "SMA"]
+Classification = Literal["A", "B", "C"]
 
 
 class ArsipCategoryOut(BaseModel):
@@ -21,7 +23,7 @@ class ArsipCategoryOut(BaseModel):
 class ArsipCategoryCreate(BaseModel):
     name: str
     code: str
-    number_format: str
+    number_format: str = ""
     active: bool = True
 
 
@@ -32,10 +34,32 @@ class ArsipCategoryUpdate(BaseModel):
     active: bool | None = None
 
 
+class ArsipJenjangSettingOut(BaseModel):
+    jenjang: Jenjang
+    jenjang_code: str
+    school_code: str
+    location: str
+    number_format: str
+    configured: bool
+    updated_at: datetime
+
+
+class ArsipJenjangSettingUpdate(BaseModel):
+    jenjang_code: str | None = None
+    school_code: str | None = None
+    location: str | None = None
+    number_format: str | None = None
+
+
 class NumberPreviewRequest(BaseModel):
     category_id: uuid.UUID | None = None
     code: str | None = None
     number_format: str | None = None
+    jenjang: Jenjang | None = None
+    classification: Classification | None = None
+    jenjang_code: str | None = None
+    school_code: str | None = None
+    location: str | None = None
     letter_date: date | None = None
 
 
@@ -50,6 +74,9 @@ class ArsipSuratOut(BaseModel):
     category_id: uuid.UUID | None = None
     category_name: str | None = None
     category_code: str | None = None
+    jenjang: Jenjang | None = None
+    classification: Classification | None = None
+    classification_label: str | None = None
     letter_date: date
     subject: str
     status: ArsipStatus

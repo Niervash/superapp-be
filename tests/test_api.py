@@ -31,7 +31,7 @@ def client(db_engine):
     with db_engine.begin() as conn:
         conn.execute(
             text(
-                "TRUNCATE TABLE arsip_surat, arsip_surat_categories, arsip_surat_counters, "
+                "TRUNCATE TABLE arsip_surat, arsip_surat_categories, arsip_surat_jenjang_settings, arsip_surat_counters, "
                 "sarana_submission_items, sarana_submissions, "
                 "student_formative_grades, subject_unit_configs, "
                 "subject_assessment_configs, teacher_assignment_subjects, "
@@ -1473,13 +1473,9 @@ def test_tu_role_arsip_surat_security_and_dashboard(
     )
 
     # Existing SARPRAS admin flow is shared with TU, but still blocked for petugas/guru.
-    level_res = client.post(
-        "/api/teaching/levels",
-        json={"code": "SD", "name": "Sekolah Dasar", "min_grade": 1, "max_grade": 6},
-        headers=admin_headers,
-    )
-    assert level_res.status_code == 201, level_res.text
-    level_id = level_res.json()["id"]
+    levels_res = client.get("/api/teaching/levels", headers=admin_headers)
+    assert levels_res.status_code == 200, levels_res.text
+    level_id = next(level["id"] for level in levels_res.json() if level["code"] == "SD")
     sarpras_res = client.post(
         "/api/sarpras/submissions",
         json={
@@ -1529,6 +1525,13 @@ def test_tu_role_arsip_surat_security_and_dashboard(
             headers=tu_headers if headers is None else headers,
         )
 
+    def update_jenjang(jenjang, payload, headers=None):
+        return client.patch(
+            f"/api/arsip-surat/jenjang/{jenjang}",
+            json=payload,
+            headers=tu_headers if headers is None else headers,
+        )
+
     def create_surat(
         category_id,
         date_value,
@@ -1536,6 +1539,8 @@ def test_tu_role_arsip_surat_security_and_dashboard(
         status_value,
         access,
         *,
+        jenjang="SMP",
+        classification="A",
         filename=None,
         content=None,
         mime=None,
@@ -1544,6 +1549,8 @@ def test_tu_role_arsip_surat_security_and_dashboard(
     ):
         data = {
             "category_id": category_id,
+            "jenjang": jenjang,
+            "classification": classification,
             "letter_date": date_value,
             "subject": subject,
             "status": status_value,
@@ -1570,11 +1577,29 @@ def test_tu_role_arsip_surat_security_and_dashboard(
     # Category and preview endpoints are TU-only and require authentication.
     assert client.get("/api/arsip-surat/categories").status_code == 401
     assert client.post("/api/arsip-surat/categories", json={}).status_code == 401
+    assert client.get("/api/arsip-surat/jenjang").status_code == 401
+    assert client.patch("/api/arsip-surat/jenjang/SMP", json={}).status_code == 401
     assert preview_number({}, headers={}).status_code == 401
     for headers in (admin_headers, petugas_headers, guru_headers):
         assert client.get("/api/arsip-surat/categories", headers=headers).status_code == 403
         assert client.post("/api/arsip-surat/categories", json={}, headers=headers).status_code == 403
+        assert client.get("/api/arsip-surat/jenjang", headers=headers).status_code == 403
+        assert update_jenjang("SMP", {}, headers=headers).status_code == 403
         assert preview_number({}, headers=headers).status_code == 403
+
+    # Default jenjang profiles are seeded: SMP is ready, SD/SMA need TU configuration.
+    jenjang_rows = client.get("/api/arsip-surat/jenjang", headers=tu_headers)
+    assert jenjang_rows.status_code == 200, jenjang_rows.text
+    jenjang_by_code = {row["jenjang"]: row for row in jenjang_rows.json()}
+    assert set(jenjang_by_code) == {"SD", "SMP", "SMA"}
+    assert jenjang_by_code["SMP"]["jenjang_code"] == "SMP"
+    assert jenjang_by_code["SMP"]["school_code"] == "GGS"
+    assert jenjang_by_code["SMP"]["location"] == "Palu"
+    assert jenjang_by_code["SMP"]["configured"] is True
+    assert jenjang_by_code["SD"]["configured"] is False
+    assert jenjang_by_code["SMA"]["configured"] is False
+    assert jenjang_by_code["SD"]["school_code"] == ""
+    assert jenjang_by_code["SMA"]["location"] == ""
 
     # Category and format validation happens before anything is persisted.
     invalid_categories = [
@@ -1588,7 +1613,6 @@ def test_tu_role_arsip_surat_security_and_dashboard(
         {"name": name, "code": "SK", "number_format": number_format}
         for name, number_format in (
             ("x" * 101, "SK/{nomor:3}"),
-            ("Kategori", ""),
             ("Kategori", "SK/{tahun}"),
             ("Kategori", "SK/{nomor}/{unknown}"),
             ("Kategori", "SK/{nomor:0}"),
@@ -1655,33 +1679,114 @@ def test_tu_role_arsip_surat_security_and_dashboard(
         headers=tu_headers,
     ).status_code == 404
 
-    # Preview is global, does not reserve a sequence, and supports unsaved formats.
-    preview_sk = preview_number({"category_id": sk["id"], "letter_date": "2026-12-01"})
+    # Preview is per jenjang, does not reserve a sequence, and supports unsaved formats.
+    assert preview_number(
+        {"category_id": sk["id"], "letter_date": "2026-12-01"}
+    ).status_code == 422
+    preview_sk = preview_number(
+        {
+            "category_id": sk["id"],
+            "jenjang": "SMP",
+            "classification": "A",
+            "letter_date": "2026-12-01",
+        }
+    )
     assert preview_sk.status_code == 200, preview_sk.text
-    assert preview_sk.json() == {"preview": "SK/001/SK/XII/2026", "sequence": 1}
-    preview_und = preview_number({"category_id": und["id"], "letter_date": "2026-12-05"})
+    assert preview_sk.json() == {
+        "preview": "001/GGS-SMP.Palu/SK/XII/2026",
+        "sequence": 1,
+    }
+    preview_und = preview_number(
+        {
+            "category_id": und["id"],
+            "jenjang": "SMP",
+            "classification": "B",
+            "letter_date": "2026-12-05",
+        }
+    )
     assert preview_und.status_code == 200, preview_und.text
-    assert preview_und.json() == {"preview": "UND/001/UND/12/26", "sequence": 1}
+    assert preview_und.json() == {
+        "preview": "001/GGS-SMP.Palu/UND/XII/2026",
+        "sequence": 1,
+    }
     preview_raw = preview_number(
         {
             "code": "X",
-            "number_format": "{nomor:2}/{kode}/{bulan_romawi}/{tahun}",
+            "number_format": (
+                "{nomor:2}/{kode_sekolah}-{jenjang}.{lokasi}/{kode_kategori}/"
+                "{klasifikasi}/{bulan_romawi}/{tahun}"
+            ),
+            "jenjang": "SMP",
+            "classification": "B",
+            "jenjang_code": "SMP",
+            "school_code": "GGS",
+            "location": "Palu",
             "letter_date": "2026-12-01",
         }
     )
     assert preview_raw.status_code == 200, preview_raw.text
-    assert preview_raw.json() == {"preview": "01/X/XII/2026", "sequence": 1}
+    assert preview_raw.json() == {
+        "preview": "01/GGS-SMP.Palu/X/B/XII/2026",
+        "sequence": 1,
+    }
+    assert preview_number(
+        {
+            "code": "X",
+            "number_format": "{nomor:2}/{klasifikasi}/{kode_sekolah}-{jenjang}.{lokasi}/{bulan_romawi}/{tahun}",
+            "jenjang": "SMP",
+            "classification": "A",
+            "jenjang_code": "SMP",
+            "school_code": "GGS",
+            "location": "Palu",
+            "letter_date": "2026-12-01",
+        }
+    ).json() == {"preview": "01/A/GGS-SMP.Palu/XII/2026", "sequence": 1}
+    assert preview_number(
+        {
+            "code": "X",
+            "number_format": "{nomor:2}/{klasifikasi}/{kode_sekolah}-{jenjang}.{lokasi}/{bulan_romawi}/{tahun}",
+            "jenjang": "SMP",
+            "jenjang_code": "SMP",
+            "school_code": "GGS",
+            "location": "Palu",
+            "letter_date": "2026-12-01",
+        }
+    ).status_code == 422
     assert preview_number({}).status_code == 422
     assert preview_number({"code": "X"}).status_code == 422
     assert preview_number(
-        {"code": "X", "number_format": "{tahun}", "letter_date": "2026-12-01"}
+        {
+            "code": "X",
+            "number_format": "{tahun}",
+            "jenjang": "SMP",
+            "letter_date": "2026-12-01",
+        }
     ).status_code == 422
     assert preview_number(
         {
             "category_id": "00000000-0000-0000-0000-000000000000",
+            "jenjang": "SMP",
             "letter_date": "2026-12-01",
         }
     ).status_code == 404
+
+    # SD/SMA formats have no invented school/location values until TU fills them.
+    assert preview_number(
+        {
+            "category_id": sk["id"],
+            "jenjang": "SD",
+            "classification": "A",
+            "letter_date": "2026-12-01",
+        }
+    ).status_code == 422
+    assert preview_number(
+        {
+            "category_id": sk["id"],
+            "jenjang": "SMA",
+            "classification": "A",
+            "letter_date": "2026-12-01",
+        }
+    ).status_code == 422
 
     # Inactive categories cannot be used to create letters or reserve a number.
     inactive_res = create_category("Nonaktif", "OFF", "OFF/{nomor}", active=False)
@@ -1689,7 +1794,12 @@ def test_tu_role_arsip_surat_security_and_dashboard(
     inactive = inactive_res.json()
     assert client.post(
         "/api/arsip-surat/number-preview",
-        json={"category_id": inactive["id"], "letter_date": "2026-12-01"},
+        json={
+            "category_id": inactive["id"],
+            "jenjang": "SMP",
+            "classification": "A",
+            "letter_date": "2026-12-01",
+        },
         headers=tu_headers,
     ).status_code == 422
     assert create_surat(
@@ -1734,26 +1844,35 @@ def test_tu_role_arsip_surat_security_and_dashboard(
         "hanya_tu",
     ).status_code == 404
     assert preview_number(
-        {"category_id": sk["id"], "letter_date": "2026-12-01"}
+        {
+            "category_id": sk["id"],
+            "jenjang": "SMP",
+            "classification": "A",
+            "letter_date": "2026-12-01",
+        }
     ).json()["sequence"] == 1
 
-    # First saved letter consumes global sequence 1 even though it is a Draft.
+    # First saved letter consumes SMP sequence 1 even though it is a Draft.
     res_001 = create_surat(
         sk["id"],
         "2026-12-01",
         "Undangan Rapat",
         "Draft",
         "semua_guru",
+        classification="A",
         filename="undangan.pdf",
         content=pdf_001,
         mime="application/pdf",
     )
     assert res_001.status_code == 201, res_001.text
     surat_001 = res_001.json()
-    assert surat_001["letter_number"] == "SK/001/SK/XII/2026"
+    assert surat_001["letter_number"] == "001/GGS-SMP.Palu/SK/XII/2026"
     assert surat_001["category_id"] == sk["id"]
     assert surat_001["category_name"] == "Surat Keputusan"
     assert surat_001["category_code"] == "SK"
+    assert surat_001["jenjang"] == "SMP"
+    assert surat_001["classification"] == "A"
+    assert surat_001["classification_label"] == "Eksternal"
     assert surat_001["has_document"] is True
     assert surat_001["issued_at"] is None
     assert client.get("/api/arsip-surat/latest", headers=tu_headers).json() is None
@@ -1773,20 +1892,23 @@ def test_tu_role_arsip_surat_security_and_dashboard(
         f"/api/arsip-surat/categories/{sk['id']}", headers=tu_headers
     ).status_code == 409
 
-    # Different category uses the same global sequence: 002, not reset to 001.
+    # Different category within SMP uses the same SMP sequence: 002, not reset to 001.
     res_002 = create_surat(
         und["id"],
         "2026-12-05",
         "Rapat Guru",
         "Diterbitkan",
         "semua_guru",
+        classification="B",
         filename="rapat-guru.pdf",
         content=pdf_002,
         mime="application/pdf",
     )
     assert res_002.status_code == 201, res_002.text
     surat_002 = res_002.json()
-    assert surat_002["letter_number"] == "UND/002/UND/12/26"
+    assert surat_002["letter_number"] == "002/GGS-SMP.Palu/UND/XII/2026"
+    assert surat_002["classification"] == "B"
+    assert surat_002["classification_label"] == "Internal"
     assert surat_002["issued_at"] is not None
     assert client.get("/api/arsip-surat/latest", headers=tu_headers).json()["letter_number"] == surat_002["letter_number"]
     assert client.get("/api/arsip-surat/latest", headers=guru_headers).json()["letter_number"] == surat_002["letter_number"]
@@ -1814,7 +1936,7 @@ def test_tu_role_arsip_surat_security_and_dashboard(
     )
     assert res_003.status_code == 201, res_003.text
     surat_003 = res_003.json()
-    assert surat_003["letter_number"] == "SK/003/SK/XII/2026"
+    assert surat_003["letter_number"] == "003/GGS-SMP.Palu/SK/XII/2026"
     assert client.get("/api/arsip-surat/latest", headers=tu_headers).json()["letter_number"] == surat_003["letter_number"]
     assert client.get("/api/arsip-surat/latest", headers=guru_headers).json()["letter_number"] == surat_002["letter_number"]
     assert [row["letter_number"] for row in client.get("/api/arsip-surat", headers=guru_headers).json()] == [
@@ -1836,13 +1958,13 @@ def test_tu_role_arsip_surat_security_and_dashboard(
     )
     assert res_004.status_code == 201, res_004.text
     surat_004 = res_004.json()
-    assert surat_004["letter_number"] == "SK/004/SK/XII/2026"
+    assert surat_004["letter_number"] == "004/GGS-SMP.Palu/SK/XII/2026"
     res_005 = create_surat(
         und["id"], "2026-12-16", "Nomor Cadangan", "Tidak Terpakai", "semua_guru"
     )
     assert res_005.status_code == 201, res_005.text
     surat_005 = res_005.json()
-    assert surat_005["letter_number"] == "UND/005/UND/12/26"
+    assert surat_005["letter_number"] == "005/GGS-SMP.Palu/UND/XII/2026"
     assert client.get("/api/arsip-surat/latest", headers=tu_headers).json()["letter_number"] == surat_003["letter_number"]
     assert client.get("/api/arsip-surat/latest", headers=guru_headers).json()["letter_number"] == surat_002["letter_number"]
     assert [row["letter_number"] for row in client.get("/api/arsip-surat", headers=guru_headers).json()] == [
@@ -1850,10 +1972,25 @@ def test_tu_role_arsip_surat_security_and_dashboard(
     ]
 
     # Preview now advances to 006 without reserving it.
-    next_preview = preview_number({"category_id": und["id"], "letter_date": "2026-12-18"})
-    assert next_preview.json() == {"preview": "UND/006/UND/12/26", "sequence": 6}
+    next_preview = preview_number(
+        {
+            "category_id": und["id"],
+            "jenjang": "SMP",
+            "classification": "C",
+            "letter_date": "2026-12-18",
+        }
+    )
+    assert next_preview.json() == {
+        "preview": "006/GGS-SMP.Palu/UND/XII/2026",
+        "sequence": 6,
+    }
     assert preview_number(
-        {"category_id": und["id"], "letter_date": "2026-12-18"}
+        {
+            "category_id": und["id"],
+            "jenjang": "SMP",
+            "classification": "C",
+            "letter_date": "2026-12-18",
+        }
     ).json() == next_preview.json()
 
     # Filters for TU and forced visibility for teachers.
@@ -1861,8 +1998,25 @@ def test_tu_role_arsip_surat_security_and_dashboard(
         surat_001["letter_number"],
         surat_002["letter_number"],
     }
-    assert [row["letter_number"] for row in list_tu(number="003/SK")] == [surat_003["letter_number"]]
+    assert [row["letter_number"] for row in list_tu(number="003/GGS-SMP")] == [surat_003["letter_number"]]
     assert [row["letter_number"] for row in list_tu(subject="undangan")] == [surat_001["letter_number"]]
+    assert {row["letter_number"] for row in list_tu(jenjang="SMP")} == {
+        surat_001["letter_number"],
+        surat_002["letter_number"],
+        surat_003["letter_number"],
+        surat_004["letter_number"],
+        surat_005["letter_number"],
+    }
+    assert list_tu(jenjang="SD") == []
+    assert {row["letter_number"] for row in list_tu(classification="A")} == {
+        surat_001["letter_number"],
+        surat_003["letter_number"],
+        surat_004["letter_number"],
+        surat_005["letter_number"],
+    }
+    assert [row["letter_number"] for row in list_tu(classification="B")] == [
+        surat_002["letter_number"]
+    ]
     assert [row["letter_number"] for row in list_tu(category_id=sk["id"])] == [
         surat_004["letter_number"],
         surat_003["letter_number"],
@@ -1950,11 +2104,23 @@ def test_tu_role_arsip_surat_security_and_dashboard(
             headers=tu_headers,
         )
         assert recategorize_res.status_code == 422, recategorize_res.text
+        rejenjang_res = client.patch(
+            f"/api/arsip-surat/{surat['id']}",
+            data={"jenjang": "SD"},
+            headers=tu_headers,
+        )
+        assert rejenjang_res.status_code == 422, rejenjang_res.text
+        reclassify_res = client.patch(
+            f"/api/arsip-surat/{surat['id']}",
+            data={"classification": "C"},
+            headers=tu_headers,
+        )
+        assert reclassify_res.status_code == 422, reclassify_res.text
     assert len(list_tu(number="099/TU/2026")) == 0
-    assert {row["letter_number"] for row in list_tu(number="004/SK")} == {
+    assert {row["letter_number"] for row in list_tu(number="004/GGS-SMP")} == {
         surat_004["letter_number"]
     }
-    assert {row["letter_number"] for row in list_tu(number="005/UND")} == {
+    assert {row["letter_number"] for row in list_tu(number="005/GGS-SMP")} == {
         surat_005["letter_number"]
     }
 
@@ -2014,7 +2180,12 @@ def test_tu_role_arsip_surat_security_and_dashboard(
         get_settings.cache_clear()
     assert len(list_tu()) == 5
     assert preview_number(
-        {"category_id": und["id"], "letter_date": "2026-12-21"}
+        {
+            "category_id": und["id"],
+            "jenjang": "SMP",
+            "classification": "A",
+            "letter_date": "2026-12-21",
+        }
     ).json()["sequence"] == 6
 
     # Replacing a document updates accessible content and removes the old file.
@@ -2060,7 +2231,7 @@ def test_tu_role_arsip_surat_security_and_dashboard(
     )
     assert guru_patch.status_code == 403
 
-    # Category edits and deactivation never rewrite old numbers; they apply to new saves only.
+    # Category and template edits never rewrite old numbers; they apply to new saves only.
     und_updated = client.patch(
         f"/api/arsip-surat/categories/{und['id']}",
         json={
@@ -2072,23 +2243,48 @@ def test_tu_role_arsip_surat_security_and_dashboard(
     assert und_updated.status_code == 200, und_updated.text
     assert und_updated.json()["name"] == "Undangan Resmi"
     old_002 = client.get(f"/api/arsip-surat/{surat_002['id']}", headers=tu_headers).json()
-    assert old_002["letter_number"] == "UND/002/UND/12/26"
+    assert old_002["letter_number"] == "002/GGS-SMP.Palu/UND/XII/2026"
     assert old_002["category_name"] == "Undangan Resmi"
     assert old_002["category_code"] == "UND"
+
+    smp_updated = update_jenjang(
+        "SMP",
+        {
+            "number_format": (
+                "{nomor:4}/{kode_sekolah}-{jenjang}.{lokasi}/{kode_kategori}/"
+                "{klasifikasi}/{bulan_romawi}/{tahun}"
+            )
+        },
+    )
+    assert smp_updated.status_code == 200, smp_updated.text
+    assert smp_updated.json()["configured"] is True
     assert preview_number(
-        {"category_id": und["id"], "letter_date": "2026-12-22"}
-    ).json() == {"preview": "UND/0006/XII/2026", "sequence": 6}
+        {
+            "category_id": und["id"],
+            "jenjang": "SMP",
+            "classification": "A",
+            "letter_date": "2026-12-22",
+        }
+    ).json() == {
+        "preview": "0006/GGS-SMP.Palu/UND/A/XII/2026",
+        "sequence": 6,
+    }
 
     res_006 = create_surat(
-        und["id"], "2026-12-22", "Format Baru", "Draft", "hanya_tu"
+        und["id"],
+        "2026-12-22",
+        "Format Baru",
+        "Draft",
+        "hanya_tu",
+        classification="A",
     )
     assert res_006.status_code == 201, res_006.text
     surat_006 = res_006.json()
-    assert surat_006["letter_number"] == "UND/0006/XII/2026"
+    assert surat_006["letter_number"] == "0006/GGS-SMP.Palu/UND/A/XII/2026"
     assert surat_006["category_name"] == "Undangan Resmi"
     assert client.get(
         f"/api/arsip-surat/{surat_002['id']}", headers=tu_headers
-    ).json()["letter_number"] == "UND/002/UND/12/26"
+    ).json()["letter_number"] == "002/GGS-SMP.Palu/UND/XII/2026"
 
     sk_code_updated = client.patch(
         f"/api/arsip-surat/categories/{sk['id']}",
@@ -2097,17 +2293,81 @@ def test_tu_role_arsip_surat_security_and_dashboard(
     )
     assert sk_code_updated.status_code == 200, sk_code_updated.text
     old_003 = client.get(f"/api/arsip-surat/{surat_003['id']}", headers=tu_headers).json()
-    assert old_003["letter_number"] == "SK/003/SK/XII/2026"
+    assert old_003["letter_number"] == "003/GGS-SMP.Palu/SK/XII/2026"
     assert old_003["category_code"] == "SR"
     assert preview_number(
-        {"category_id": sk["id"], "letter_date": "2027-01-05"}
-    ).json() == {"preview": "SK/007/SR/I/2027", "sequence": 7}
+        {
+            "category_id": sk["id"],
+            "jenjang": "SMP",
+            "classification": "B",
+            "letter_date": "2027-01-05",
+        }
+    ).json() == {
+        "preview": "0007/GGS-SMP.Palu/SR/B/I/2027",
+        "sequence": 7,
+    }
     duplicate_after_rename = client.patch(
         f"/api/arsip-surat/categories/{und['id']}",
         json={"code": "sr"},
         headers=tu_headers,
     )
     assert duplicate_after_rename.status_code == 409, duplicate_after_rename.text
+
+    # SD is configured later by TU and gets its own independent sequence.
+    sd_updated = update_jenjang(
+        "SD",
+        {
+            "jenjang_code": "SD",
+            "school_code": "SDN1",
+            "location": "Palu",
+            "number_format": (
+                "{nomor:3}/{kode_sekolah}-{jenjang}.{lokasi}/{kode_kategori}/"
+                "{klasifikasi}/{bulan_romawi}/{tahun}"
+            ),
+        },
+    )
+    assert sd_updated.status_code == 200, sd_updated.text
+    assert sd_updated.json()["configured"] is True
+    sd_letter = create_surat(
+        sk["id"],
+        "2027-02-01",
+        "Surat Jenjang SD",
+        "Draft",
+        "hanya_tu",
+        jenjang="SD",
+        classification="C",
+    )
+    assert sd_letter.status_code == 201, sd_letter.text
+    surat_sd = sd_letter.json()
+    assert surat_sd["letter_number"] == "001/SDN1-SD.Palu/SR/C/II/2027"
+    assert surat_sd["jenjang"] == "SD"
+    assert surat_sd["classification"] == "C"
+    assert surat_sd["classification_label"] == "Sesama"
+    assert preview_number(
+        {
+            "category_id": sk["id"],
+            "jenjang": "SMP",
+            "classification": "B",
+            "letter_date": "2027-01-05",
+        }
+    ).json()["sequence"] == 7
+    assert create_surat(
+        sk["id"],
+        "2027-02-01",
+        "SMA Belum Diatur",
+        "Draft",
+        "hanya_tu",
+        jenjang="SMA",
+        classification="A",
+    ).status_code == 422
+    assert preview_number(
+        {
+            "category_id": sk["id"],
+            "jenjang": "SMA",
+            "classification": "A",
+            "letter_date": "2027-02-01",
+        }
+    ).status_code == 422
 
     deactivate_und = client.patch(
         f"/api/arsip-surat/categories/{und['id']}",
@@ -2116,17 +2376,27 @@ def test_tu_role_arsip_surat_security_and_dashboard(
     )
     assert deactivate_und.status_code == 200, deactivate_und.text
     assert preview_number(
-        {"category_id": und["id"], "letter_date": "2026-12-23"}
+        {
+            "category_id": und["id"],
+            "jenjang": "SMP",
+            "classification": "A",
+            "letter_date": "2026-12-23",
+        }
     ).status_code == 422
     assert create_surat(
         und["id"], "2026-12-23", "Kategori Nonaktif", "Draft", "hanya_tu"
     ).status_code == 422
     assert preview_number(
-        {"category_id": sk["id"], "letter_date": "2027-01-05"}
+        {
+            "category_id": sk["id"],
+            "jenjang": "SMP",
+            "classification": "B",
+            "letter_date": "2027-01-05",
+        }
     ).json()["sequence"] == 7
     assert client.get(
         f"/api/arsip-surat/{surat_006['id']}", headers=tu_headers
-    ).json()["letter_number"] == "UND/0006/XII/2026"
+    ).json()["letter_number"] == "0006/GGS-SMP.Palu/UND/A/XII/2026"
     assert client.delete(
         f"/api/arsip-surat/categories/{und['id']}", headers=tu_headers
     ).status_code == 409
@@ -2154,7 +2424,7 @@ def test_tu_role_arsip_surat_security_and_dashboard(
     ).status_code == 401
 
 
-def test_concurrent_letter_numbering_is_global_and_unique(client: TestClient, db_engine):
+def test_concurrent_letter_numbering_per_jenjang_and_unique(client: TestClient, db_engine):
     from concurrent.futures import ThreadPoolExecutor
     from datetime import date, datetime, timezone
     import uuid
@@ -2162,7 +2432,13 @@ def test_concurrent_letter_numbering_is_global_and_unique(client: TestClient, db
 
     from sqlalchemy.orm import sessionmaker
 
-    from app.modules.arsip_surat.models import ArsipCategory, ArsipSurat, ArsipSuratCounter
+    from app.modules.arsip_surat.models import (
+        ArsipCategory,
+        ArsipJenjangSetting,
+        ArsipSurat,
+        ArsipSuratCounter,
+        jenjang_counter_scope,
+    )
     from app.modules.arsip_surat.numbering import reserve_next_number
 
     admin_headers = _login(client, "admin", "admin123")
@@ -2182,22 +2458,27 @@ def test_concurrent_letter_numbering_is_global_and_unique(client: TestClient, db
         json={
             "name": "Kategori Konkuren",
             "code": "KON",
-            "number_format": "KON/{nomor:3}/{kode}",
             "active": True,
         },
         headers=tu_headers,
     )
     assert category_res.status_code == 201, category_res.text
     category = category_res.json()
+    assert client.get("/api/arsip-surat/jenjang", headers=tu_headers).status_code == 200
 
     SessionLocal = sessionmaker(bind=db_engine, autocommit=False, autoflush=False)
     with SessionLocal() as db:
         category_row = db.get(ArsipCategory, uuid.UUID(category["id"]))
         assert category_row is not None and category_row.created_by_id
+        setting = db.get(ArsipJenjangSetting, "SMP")
+        assert setting is not None
         user_id = category_row.created_by_id
         category_id = category_row.id
-        format_value = category_row.number_format
+        number_format = setting.number_format
         code = category_row.code
+        jenjang_code = setting.jenjang_code
+        school_code = setting.school_code
+        location = setting.location
 
     worker_count = 8
     barrier = Barrier(worker_count)
@@ -2207,9 +2488,14 @@ def test_concurrent_letter_numbering_is_global_and_unique(client: TestClient, db
             barrier.wait()
             sequence, rendered = reserve_next_number(
                 db,
-                number_format=format_value,
+                jenjang="SMP",
+                number_format=number_format,
                 code=code,
+                classification="A",
                 letter_date=date(2026, 12, 1),
+                jenjang_code=jenjang_code,
+                school_code=school_code,
+                location=location,
             )
             now = datetime.now(timezone.utc)
             db.add(
@@ -2218,6 +2504,8 @@ def test_concurrent_letter_numbering_is_global_and_unique(client: TestClient, db
                     letter_number=rendered,
                     number_normalized=rendered.strip().lower(),
                     category_id=category_id,
+                    jenjang="SMP",
+                    classification="A",
                     letter_date=date(2026, 12, 1),
                     subject=f"Konkuren {index}",
                     status="Draft",
@@ -2234,18 +2522,29 @@ def test_concurrent_letter_numbering_is_global_and_unique(client: TestClient, db
     with ThreadPoolExecutor(max_workers=worker_count) as pool:
         results = list(pool.map(allocate_one, range(worker_count)))
 
-    expected = [f"KON/{number:03d}/KON" for number in range(1, worker_count + 1)]
+    expected = [
+        f"{number:03d}/GGS-SMP.Palu/KON/XII/2026"
+        for number in range(1, worker_count + 1)
+    ]
     assert sorted(results) == expected
     with SessionLocal() as db:
-        counter = db.get(ArsipSuratCounter, "GLOBAL")
+        counter = db.get(ArsipSuratCounter, jenjang_counter_scope("SMP"))
         assert counter is not None and counter.last_number == worker_count
         count = db.query(ArsipSurat).count()
         assert count == worker_count
 
     preview_res = client.post(
         "/api/arsip-surat/number-preview",
-        json={"category_id": category["id"], "letter_date": "2026-12-02"},
+        json={
+            "category_id": category["id"],
+            "jenjang": "SMP",
+            "classification": "A",
+            "letter_date": "2026-12-02",
+        },
         headers=tu_headers,
     )
     assert preview_res.status_code == 200, preview_res.text
-    assert preview_res.json() == {"preview": "KON/009/KON", "sequence": 9}
+    assert preview_res.json() == {
+        "preview": "009/GGS-SMP.Palu/KON/XII/2026",
+        "sequence": 9,
+    }

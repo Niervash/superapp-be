@@ -19,30 +19,41 @@ from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.deps import require_roles
-from app.modules.arsip_surat.models import ArsipCategory, ArsipSurat
+from app.modules.arsip_surat.models import (
+    ArsipCategory,
+    ArsipJenjangSetting,
+    ArsipSurat,
+)
 from app.modules.arsip_surat.numbering import (
     NumberingError,
     preview_next_number,
     reserve_next_number,
     validate_category_code,
     validate_category_name,
+    validate_format_part,
     validate_number_format,
 )
 from app.modules.arsip_surat.schemas import (
     ArsipCategoryCreate,
     ArsipCategoryOut,
     ArsipCategoryUpdate,
+    ArsipJenjangSettingOut,
+    ArsipJenjangSettingUpdate,
     ArsipStatus,
     ArsipSuratOut,
+    Classification,
     DocumentAccess,
+    Jenjang,
     NumberPreviewOut,
     NumberPreviewRequest,
 )
 from app.modules.arsip_surat.service import (
+    ensure_jenjang_settings,
     get_latest_published,
     normalize_letter_number,
     to_arsip_out,
     to_category_out,
+    to_jenjang_out,
 )
 from app.modules.arsip_surat.storage import (
     DocumentValidationError,
@@ -126,6 +137,19 @@ def _get_active_category_for_letter(
     return category
 
 
+def _get_jenjang_setting(
+    db: Session, jenjang: str, *, commit_defaults: bool = False
+) -> ArsipJenjangSetting:
+    rows = ensure_jenjang_settings(db, commit=commit_defaults)
+    for row in rows:
+        if row.jenjang == jenjang:
+            return row
+    raise HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        detail=f"Jenjang pendidikan {jenjang} tidak dikenal.",
+    )
+
+
 def _ensure_category_code_unique(
     db: Session,
     code_normalized: str,
@@ -179,7 +203,11 @@ def create_category(
     try:
         name = validate_category_name(payload.name)
         code, code_normalized = validate_category_code(payload.code)
-        number_format = validate_number_format(payload.number_format)
+        number_format = (
+            validate_number_format(payload.number_format)
+            if payload.number_format.strip()
+            else ""
+        )
     except NumberingError as exc:
         _raise_numbering_error(exc)
     _ensure_category_code_unique(db, code_normalized)
@@ -237,7 +265,9 @@ def update_category(
             category.code = code
             category.code_normalized = code_normalized
         if payload.number_format is not None:
-            category.number_format = validate_number_format(payload.number_format)
+            category.number_format = validate_number_format(
+                payload.number_format, allow_empty=True
+            )
     except NumberingError as exc:
         _raise_numbering_error(exc)
 
@@ -289,6 +319,57 @@ def delete_category(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
+@router.get("/jenjang", response_model=list[ArsipJenjangSettingOut])
+def list_jenjang_settings(
+    _: User = Depends(require_roles("tu")),
+    db: Session = Depends(get_db),
+):
+    rows = ensure_jenjang_settings(db, commit=True)
+    return [to_jenjang_out(row) for row in rows]
+
+
+@router.patch("/jenjang/{jenjang}", response_model=ArsipJenjangSettingOut)
+def update_jenjang_setting(
+    jenjang: Jenjang,
+    payload: ArsipJenjangSettingUpdate,
+    current_user: User = Depends(require_roles("tu")),
+    db: Session = Depends(get_db),
+):
+    setting = _get_jenjang_setting(db, jenjang)
+    try:
+        if payload.jenjang_code is not None:
+            setting.jenjang_code = validate_format_part(
+                payload.jenjang_code, "Kode jenjang", 30
+            )
+        if payload.school_code is not None:
+            setting.school_code = validate_format_part(
+                payload.school_code, "Kode sekolah", 50
+            )
+        if payload.location is not None:
+            setting.location = validate_format_part(
+                payload.location, "Lokasi", 100
+            )
+        if payload.number_format is not None:
+            setting.number_format = validate_number_format(
+                payload.number_format, allow_empty=True
+            )
+    except NumberingError as exc:
+        _raise_numbering_error(exc)
+
+    setting.updated_by_id = current_user.id
+    setting.updated_at = datetime.now(UTC)
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Pengaturan format jenjang gagal disimpan karena konflik data.",
+        ) from exc
+    db.refresh(setting)
+    return to_jenjang_out(setting)
+
+
 @router.post("/number-preview", response_model=NumberPreviewOut)
 def preview_number(
     payload: NumberPreviewRequest,
@@ -296,6 +377,8 @@ def preview_number(
     db: Session = Depends(get_db),
 ):
     try:
+        if payload.jenjang is None:
+            raise NumberingError("Jenjang pendidikan wajib dipilih untuk pratinjau nomor.")
         if payload.category_id is not None:
             category = _get_category_or_404(db, payload.category_id)
             if not category.active:
@@ -304,7 +387,25 @@ def preview_number(
                     detail="Kategori surat tidak aktif sehingga tidak dapat dipakai untuk surat baru.",
                 )
             code = category.code
-            number_format = category.number_format
+            setting = _get_jenjang_setting(db, payload.jenjang)
+            number_format = (
+                validate_number_format(payload.number_format)
+                if payload.number_format is not None
+                else setting.number_format
+            )
+            jenjang_code = (
+                payload.jenjang_code
+                if payload.jenjang_code is not None
+                else setting.jenjang_code
+            )
+            school_code = (
+                payload.school_code
+                if payload.school_code is not None
+                else setting.school_code
+            )
+            location = (
+                payload.location if payload.location is not None else setting.location
+            )
         else:
             if payload.code is None or payload.number_format is None:
                 raise HTTPException(
@@ -313,11 +414,27 @@ def preview_number(
                 )
             code, _ = validate_category_code(payload.code)
             number_format = validate_number_format(payload.number_format)
+            jenjang_code = (
+                payload.jenjang_code
+                if payload.jenjang_code is not None
+                else payload.jenjang
+            )
+            school_code = payload.school_code or ""
+            location = payload.location or ""
+        if not number_format.strip():
+            raise NumberingError(
+                f"Format nomor surat untuk jenjang {payload.jenjang} belum diatur."
+            )
         sequence, rendered = preview_next_number(
             db,
+            jenjang=payload.jenjang,
             number_format=number_format,
             code=code,
+            classification=payload.classification,
             letter_date=payload.letter_date,
+            jenjang_code=jenjang_code,
+            school_code=school_code,
+            location=location,
         )
     except NumberingError as exc:
         _raise_numbering_error(exc)
@@ -330,6 +447,8 @@ def list_arsip_surat(
     number: str | None = Query(default=None),
     subject: str | None = Query(default=None),
     category_id: uuid.UUID | None = Query(default=None),
+    jenjang: Jenjang | None = Query(default=None),
+    classification: Classification | None = Query(default=None),
     year: int | None = Query(default=None, ge=1900, le=2100),
     date_from: date | None = Query(default=None),
     date_to: date | None = Query(default=None),
@@ -363,6 +482,10 @@ def list_arsip_surat(
         stmt = stmt.where(ArsipSurat.document_access == document_access)
     if category_id is not None:
         stmt = stmt.where(ArsipSurat.category_id == category_id)
+    if jenjang is not None:
+        stmt = stmt.where(ArsipSurat.jenjang == jenjang)
+    if classification is not None:
+        stmt = stmt.where(ArsipSurat.classification == classification)
     if current_user.role == "pengguna":
         stmt = stmt.where(
             ArsipSurat.status == "Diterbitkan",
@@ -413,6 +536,8 @@ def latest_arsip_surat(
 @router.post("", response_model=ArsipSuratOut, status_code=status.HTTP_201_CREATED)
 async def create_arsip_surat(
     category_id: uuid.UUID = Form(...),
+    jenjang: Jenjang = Form(...),
+    classification: Classification = Form(...),
     letter_date: date = Form(...),
     subject: str = Form(...),
     status_value: ArsipStatus = Form(default="Draft", alias="status"),
@@ -422,13 +547,14 @@ async def create_arsip_surat(
     current_user: User = Depends(require_roles("tu")),
     db: Session = Depends(get_db),
 ):
-    """TU records an archive; category format generates the final global number at save."""
+    """TU records an archive; jenjang format generates the final number at save."""
     if manual_letter_number is not None:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Nomor surat dibuat otomatis dari kategori dan format penomoran.",
+            detail="Nomor surat dibuat otomatis dari kategori, jenjang, dan format penomoran.",
         )
     category = _get_active_category_for_letter(db, category_id)
+    setting = _get_jenjang_setting(db, jenjang)
     clean_subject = _clean_required_text(subject, "Perihal surat", 500)
     if status_value == "Diterbitkan" and document is None:
         raise HTTPException(
@@ -444,11 +570,20 @@ async def create_arsip_surat(
             _raise_document_error(exc)
 
     try:
+        if not setting.number_format.strip():
+            raise NumberingError(
+                f"Format nomor surat untuk jenjang {jenjang} belum diatur."
+            )
         _, letter_number = reserve_next_number(
             db,
-            number_format=category.number_format,
+            jenjang=jenjang,
+            number_format=setting.number_format,
             code=category.code,
+            classification=classification,
             letter_date=letter_date,
+            jenjang_code=setting.jenjang_code,
+            school_code=setting.school_code,
+            location=setting.location,
         )
     except NumberingError as exc:
         if stored:
@@ -463,6 +598,8 @@ async def create_arsip_surat(
         number_normalized=normalized,
         category_id=category.id,
         category=category,
+        jenjang=jenjang,
+        classification=classification,
         letter_date=letter_date,
         subject=clean_subject,
         status=status_value,
@@ -512,14 +649,21 @@ async def update_arsip_surat(
     document: UploadFile | None = File(default=None),
     manual_letter_number: str | None = Form(default=None, alias="letter_number"),
     next_category_id: uuid.UUID | None = Form(default=None, alias="category_id"),
+    next_jenjang: Jenjang | None = Form(default=None, alias="jenjang"),
+    next_classification: Classification | None = Form(default=None, alias="classification"),
     current_user: User = Depends(require_roles("tu")),
     db: Session = Depends(get_db),
 ):
-    """TU updates archive metadata/document. Number/category are immutable after save."""
-    if manual_letter_number is not None or next_category_id is not None:
+    """TU updates archive metadata/document. Number/category/jenjang/classification are immutable."""
+    if (
+        manual_letter_number is not None
+        or next_category_id is not None
+        or next_jenjang is not None
+        or next_classification is not None
+    ):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Nomor dan kategori surat tidak dapat diubah setelah surat disimpan.",
+            detail="Nomor, kategori, jenjang, dan klasifikasi surat tidak dapat diubah setelah surat disimpan.",
         )
     surat = _get_accessible_surat(db, surat_id, current_user)
 
