@@ -22,9 +22,9 @@ ARSIP_STATUSES = ("Draft", "Diterbitkan", "Dibatalkan", "Tidak Terpakai")
 ARSIP_ACCESS_OPTIONS = ("semua_guru", "hanya_tu")
 ARSIP_JENJANG_OPTIONS = ("SD", "SMP", "SMA")
 ARSIP_CLASSIFICATIONS = {
-    "A": "Eksternal",
-    "B": "Internal",
-    "C": "Sesama",
+    "A": "Internal",
+    "B": "Eksternal",
+    "C": "Istimewa",
 }
 DEFAULT_NUMBER_FORMAT = (
     "{nomor:3}/{kode_sekolah}-{jenjang}.{lokasi}/{kode_kategori}/{bulan_romawi}/{tahun}"

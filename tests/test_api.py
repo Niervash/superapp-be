@@ -1877,7 +1877,7 @@ def test_tu_role_arsip_surat_security_and_dashboard(
     assert surat_001["category_code"] == "SK"
     assert surat_001["jenjang"] == "SMP"
     assert surat_001["classification"] == "A"
-    assert surat_001["classification_label"] == "Eksternal"
+    assert surat_001["classification_label"] == "Internal"
     assert surat_001["has_document"] is True
     assert surat_001["issued_at"] is None
     assert client.get("/api/arsip-surat/latest", headers=tu_headers).json() is None
@@ -1914,7 +1914,7 @@ def test_tu_role_arsip_surat_security_and_dashboard(
     surat_002 = res_002.json()
     assert surat_002["letter_number"] == "002/GGS-SMP.Palu/UND/XII/2026"
     assert surat_002["classification"] == "B"
-    assert surat_002["classification_label"] == "Internal"
+    assert surat_002["classification_label"] == "Eksternal"
     assert surat_002["public_visible"] is True
     assert surat_002["issued_at"] is not None
 
@@ -1930,7 +1930,7 @@ def test_tu_role_arsip_surat_security_and_dashboard(
             "category_code": "UND",
             "jenjang": "SMP",
             "classification": "B",
-            "classification_label": "Internal",
+            "classification_label": "Eksternal",
             "status": "Diterbitkan",
         }
     ]
@@ -2394,7 +2394,7 @@ def test_tu_role_arsip_surat_security_and_dashboard(
     assert surat_sd["letter_number"] == "001/SDN1-SD.Palu/SR/C/II/2027"
     assert surat_sd["jenjang"] == "SD"
     assert surat_sd["classification"] == "C"
-    assert surat_sd["classification_label"] == "Sesama"
+    assert surat_sd["classification_label"] == "Istimewa"
     assert preview_number(
         {
             "category_id": sk["id"],
