@@ -46,6 +46,7 @@ from app.modules.arsip_surat.schemas import (
     Jenjang,
     NumberPreviewOut,
     NumberPreviewRequest,
+    PublicArsipSuratOut,
 )
 from app.modules.arsip_surat.service import (
     ensure_jenjang_settings,
@@ -54,6 +55,7 @@ from app.modules.arsip_surat.service import (
     to_arsip_out,
     to_category_out,
     to_jenjang_out,
+    to_public_arsip_out,
 )
 from app.modules.arsip_surat.storage import (
     DocumentValidationError,
@@ -533,6 +535,47 @@ def latest_arsip_surat(
     return to_arsip_out(surat) if surat else None
 
 
+@router.get("/public", response_model=list[PublicArsipSuratOut])
+def list_public_arsip_surat(
+    q: str | None = Query(default=None),
+    jenjang: Jenjang | None = Query(default=None),
+    year: int | None = Query(default=None, ge=1900, le=2100),
+    limit: int = Query(default=100, ge=1, le=200),
+    db: Session = Depends(get_db),
+):
+    """Unauthenticated read-only metadata of issued letters marked public by TU."""
+    stmt = (
+        select(ArsipSurat)
+        .where(
+            ArsipSurat.status == "Diterbitkan",
+            ArsipSurat.public_visible.is_(True),
+        )
+        .order_by(
+            ArsipSurat.letter_date.desc(),
+            ArsipSurat.issued_at.desc().nullslast(),
+            ArsipSurat.created_at.desc(),
+        )
+        .limit(limit)
+    )
+    if jenjang is not None:
+        stmt = stmt.where(ArsipSurat.jenjang == jenjang)
+    if year is not None:
+        stmt = stmt.where(
+            ArsipSurat.letter_date >= date(year, 1, 1),
+            ArsipSurat.letter_date <= date(year, 12, 31),
+        )
+    if q and q.strip():
+        like_q = f"%{q.strip().lower()}%"
+        stmt = stmt.where(
+            or_(
+                func.lower(ArsipSurat.letter_number).like(like_q),
+                func.lower(ArsipSurat.subject).like(like_q),
+            )
+        )
+    rows = list(db.scalars(stmt).all())
+    return [to_public_arsip_out(row) for row in rows]
+
+
 @router.post("", response_model=ArsipSuratOut, status_code=status.HTTP_201_CREATED)
 async def create_arsip_surat(
     category_id: uuid.UUID = Form(...),
@@ -542,6 +585,7 @@ async def create_arsip_surat(
     subject: str = Form(...),
     status_value: ArsipStatus = Form(default="Draft", alias="status"),
     document_access: DocumentAccess = Form(default="hanya_tu"),
+    public_visible: bool = Form(default=False),
     document: UploadFile | None = File(default=None),
     manual_letter_number: str | None = Form(default=None, alias="letter_number"),
     current_user: User = Depends(require_roles("tu")),
@@ -604,6 +648,7 @@ async def create_arsip_surat(
         subject=clean_subject,
         status=status_value,
         document_access=document_access,
+        public_visible=public_visible,
         document_storage_name=stored.storage_name if stored else None,
         document_original_name=stored.original_name if stored else None,
         document_content_type=stored.content_type if stored else None,
@@ -646,6 +691,7 @@ async def update_arsip_surat(
     subject: str | None = Form(default=None),
     status_value: ArsipStatus | None = Form(default=None, alias="status"),
     document_access: DocumentAccess | None = Form(default=None),
+    public_visible: bool | None = Form(default=None),
     document: UploadFile | None = File(default=None),
     manual_letter_number: str | None = Form(default=None, alias="letter_number"),
     next_category_id: uuid.UUID | None = Form(default=None, alias="category_id"),
@@ -701,6 +747,8 @@ async def update_arsip_surat(
         surat.issued_at = now
     if document_access is not None:
         surat.document_access = document_access
+    if public_visible is not None:
+        surat.public_visible = public_visible
     if stored is not None:
         surat.document_storage_name = stored.storage_name
         surat.document_original_name = stored.original_name

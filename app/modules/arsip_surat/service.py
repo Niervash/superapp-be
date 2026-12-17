@@ -17,6 +17,7 @@ from app.modules.arsip_surat.schemas import (
     ArsipCategoryOut,
     ArsipJenjangSettingOut,
     ArsipSuratOut,
+    PublicArsipSuratOut,
 )
 
 
@@ -53,6 +54,7 @@ def to_arsip_out(surat: ArsipSurat) -> ArsipSuratOut:
         subject=surat.subject,
         status=surat.status,
         document_access=surat.document_access,
+        public_visible=surat.public_visible,
         has_document=bool(surat.document_storage_name),
         document_original_name=surat.document_original_name,
         document_content_type=surat.document_content_type,
@@ -60,6 +62,25 @@ def to_arsip_out(surat: ArsipSurat) -> ArsipSuratOut:
         issued_at=surat.issued_at,
         created_at=surat.created_at,
         updated_at=surat.updated_at,
+    )
+
+
+def to_public_arsip_out(surat: ArsipSurat) -> PublicArsipSuratOut:
+    category = surat.category
+    return PublicArsipSuratOut(
+        letter_number=surat.letter_number,
+        letter_date=surat.letter_date,
+        subject=surat.subject,
+        category_name=category.name if category else None,
+        category_code=category.code if category else None,
+        jenjang=surat.jenjang,
+        classification=surat.classification,
+        classification_label=(
+            ARSIP_CLASSIFICATIONS.get(surat.classification)
+            if surat.classification
+            else None
+        ),
+        status=surat.status,
     )
 
 

@@ -81,6 +81,7 @@ class ArsipSuratOut(BaseModel):
     subject: str
     status: ArsipStatus
     document_access: DocumentAccess
+    public_visible: bool
     has_document: bool
     document_original_name: str | None = None
     document_content_type: str | None = None
@@ -88,3 +89,15 @@ class ArsipSuratOut(BaseModel):
     issued_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
+
+
+class PublicArsipSuratOut(BaseModel):
+    letter_number: str
+    letter_date: date
+    subject: str
+    category_name: str | None = None
+    category_code: str | None = None
+    jenjang: Jenjang | None = None
+    classification: Classification | None = None
+    classification_label: str | None = None
+    status: ArsipStatus

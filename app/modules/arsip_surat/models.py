@@ -9,6 +9,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     String,
+    false,
     true,
 )
 from sqlalchemy.dialects.postgresql import UUID
@@ -163,6 +164,9 @@ class ArsipSurat(Base):
     status: Mapped[str] = mapped_column(String(30), nullable=False, default="Draft", index=True)
     document_access: Mapped[str] = mapped_column(
         String(20), nullable=False, default="hanya_tu"
+    )
+    public_visible: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
     )
 
     document_storage_name: Mapped[str | None] = mapped_column(

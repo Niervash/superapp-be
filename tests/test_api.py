@@ -1541,6 +1541,7 @@ def test_tu_role_arsip_surat_security_and_dashboard(
         *,
         jenjang="SMP",
         classification="A",
+        public_visible=False,
         filename=None,
         content=None,
         mime=None,
@@ -1555,6 +1556,7 @@ def test_tu_role_arsip_surat_security_and_dashboard(
             "subject": subject,
             "status": status_value,
             "document_access": access,
+            "public_visible": str(public_visible).lower(),
         }
         data.update(extra)
         files = None
@@ -1580,6 +1582,9 @@ def test_tu_role_arsip_surat_security_and_dashboard(
     assert client.get("/api/arsip-surat/jenjang").status_code == 401
     assert client.patch("/api/arsip-surat/jenjang/SMP", json={}).status_code == 401
     assert preview_number({}, headers={}).status_code == 401
+    public_empty = client.get("/api/arsip-surat/public")
+    assert public_empty.status_code == 200
+    assert public_empty.json() == []
     for headers in (admin_headers, petugas_headers, guru_headers):
         assert client.get("/api/arsip-surat/categories", headers=headers).status_code == 403
         assert client.post("/api/arsip-surat/categories", json={}, headers=headers).status_code == 403
@@ -1900,6 +1905,7 @@ def test_tu_role_arsip_surat_security_and_dashboard(
         "Diterbitkan",
         "semua_guru",
         classification="B",
+        public_visible=True,
         filename="rapat-guru.pdf",
         content=pdf_002,
         mime="application/pdf",
@@ -1909,7 +1915,30 @@ def test_tu_role_arsip_surat_security_and_dashboard(
     assert surat_002["letter_number"] == "002/GGS-SMP.Palu/UND/XII/2026"
     assert surat_002["classification"] == "B"
     assert surat_002["classification_label"] == "Internal"
+    assert surat_002["public_visible"] is True
     assert surat_002["issued_at"] is not None
+
+    # Public metadata endpoint is anonymous, read-only, and only exposes issued public letters.
+    public_rows = client.get("/api/arsip-surat/public")
+    assert public_rows.status_code == 200, public_rows.text
+    assert public_rows.json() == [
+        {
+            "letter_number": surat_002["letter_number"],
+            "letter_date": "2026-12-05",
+            "subject": "Rapat Guru",
+            "category_name": "Undangan",
+            "category_code": "UND",
+            "jenjang": "SMP",
+            "classification": "B",
+            "classification_label": "Internal",
+            "status": "Diterbitkan",
+        }
+    ]
+    assert client.get(
+        "/api/arsip-surat/public", params={"q": "rapat", "jenjang": "SMP", "year": 2026}
+    ).json() == public_rows.json()
+    assert client.get("/api/arsip-surat/public", params={"jenjang": "SD"}).json() == []
+    assert client.get("/api/arsip-surat/public", params={"year": 2025}).json() == []
     assert client.get("/api/arsip-surat/latest", headers=tu_headers).json()["letter_number"] == surat_002["letter_number"]
     assert client.get("/api/arsip-surat/latest", headers=guru_headers).json()["letter_number"] == surat_002["letter_number"]
     guru_rows = client.get("/api/arsip-surat", headers=guru_headers).json()
@@ -1951,6 +1980,9 @@ def test_tu_role_arsip_surat_security_and_dashboard(
     )
     assert tu_internal_doc.status_code == 200
     assert tu_internal_doc.content == docx_003
+    assert [row["letter_number"] for row in client.get("/api/arsip-surat/public").json()] == [
+        surat_002["letter_number"]
+    ]
 
     # Canceled and unused letters keep permanent numbers and never become latest.
     res_004 = create_surat(
@@ -2063,14 +2095,22 @@ def test_tu_role_arsip_surat_security_and_dashboard(
     # Publishing a draft (existing file) makes it latest; canceling reverts latest.
     publish_001 = client.patch(
         f"/api/arsip-surat/{surat_001['id']}",
-        data={"status": "Diterbitkan", "letter_date": "2026-12-20"},
+        data={
+            "status": "Diterbitkan",
+            "letter_date": "2026-12-20",
+            "public_visible": "true",
+        },
         headers=tu_headers,
     )
     assert publish_001.status_code == 200, publish_001.text
     assert publish_001.json()["status"] == "Diterbitkan"
     assert publish_001.json()["letter_date"] == "2026-12-20"
     assert publish_001.json()["issued_at"] is not None
+    assert publish_001.json()["public_visible"] is True
     assert publish_001.json()["letter_number"] == surat_001["letter_number"]
+    assert {
+        row["letter_number"] for row in client.get("/api/arsip-surat/public").json()
+    } == {surat_001["letter_number"], surat_002["letter_number"]}
     assert client.get("/api/arsip-surat/latest", headers=tu_headers).json()["letter_number"] == surat_001["letter_number"]
     assert client.get("/api/arsip-surat/latest", headers=guru_headers).json()["letter_number"] == surat_001["letter_number"]
     assert {
@@ -2084,6 +2124,9 @@ def test_tu_role_arsip_surat_security_and_dashboard(
     )
     assert cancel_001.status_code == 200, cancel_001.text
     assert cancel_001.json()["status"] == "Dibatalkan"
+    assert [row["letter_number"] for row in client.get("/api/arsip-surat/public").json()] == [
+        surat_002["letter_number"]
+    ]
     assert client.get("/api/arsip-surat/latest", headers=tu_headers).json()["letter_number"] == surat_003["letter_number"]
     assert client.get("/api/arsip-surat/latest", headers=guru_headers).json()["letter_number"] == surat_002["letter_number"]
     assert [row["letter_number"] for row in client.get("/api/arsip-surat", headers=guru_headers).json()] == [
@@ -2419,6 +2462,10 @@ def test_tu_role_arsip_surat_security_and_dashboard(
     assert client.post("/api/arsip-surat", data={}).status_code == 401
     assert client.get("/api/arsip-surat/categories").status_code == 401
     assert client.post("/api/arsip-surat/number-preview", json={}).status_code == 401
+    assert client.patch(
+        f"/api/arsip-surat/{surat_002['id']}", data={"subject": "Anonim"}
+    ).status_code == 401
+    assert client.get("/api/arsip-surat/public").status_code == 200
     assert client.delete(
         f"/api/arsip-surat/categories/{sk['id']}"
     ).status_code == 401
