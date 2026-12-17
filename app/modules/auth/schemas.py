@@ -9,7 +9,7 @@ class LoginRequest(BaseModel):
     password: str = Field(min_length=1, max_length=128)
 
 
-UserRole = Literal["admin", "petugas", "pengguna"]
+UserRole = Literal["admin", "petugas", "pengguna", "tu"]
 
 
 class UserOut(BaseModel):

@@ -9,7 +9,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.core.database import get_db
-from app.core.deps import require_admin
+from app.core.deps import require_roles
 from app.modules.auth.models import User
 from app.modules.sarpras.export import ExportTemplateError, render_submission_docx
 from app.modules.sarpras.models import SaranaSubmission, SaranaSubmissionItem
@@ -79,6 +79,21 @@ def list_public_levels(db: Session = Depends(get_db)):
             select(EducationLevel)
             .where(EducationLevel.active.is_(True))
             .order_by(EducationLevel.min_grade.asc(), EducationLevel.code.asc())
+        ).all()
+    )
+
+
+@router.get("/levels/all", response_model=list[PublicEducationLevelOut])
+def list_management_levels(
+    _: User = Depends(require_roles("admin", "tu")),
+    db: Session = Depends(get_db),
+):
+    """List education levels for Admin/TU SARPRAS management filters."""
+    return list(
+        db.scalars(
+            select(EducationLevel).order_by(
+                EducationLevel.min_grade.asc(), EducationLevel.code.asc()
+            )
         ).all()
     )
 
@@ -176,10 +191,10 @@ def list_submissions(
     classroom: str | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
-    _: User = Depends(require_admin),
+    _: User = Depends(require_roles("admin", "tu")),
     db: Session = Depends(get_db),
 ):
-    """Admin-only review list of submitted facilities requests."""
+    """Admin/TU review list of submitted facilities requests."""
     stmt = (
         select(SaranaSubmission)
         .options(
@@ -230,10 +245,10 @@ def _get_submission(db: Session, submission_id: uuid.UUID) -> SaranaSubmission |
 @router.get("/submissions/{submission_id}", response_model=SarprasSubmissionDetailOut)
 def get_submission(
     submission_id: uuid.UUID,
-    _: User = Depends(require_admin),
+    _: User = Depends(require_roles("admin", "tu")),
     db: Session = Depends(get_db),
 ):
-    """Admin-only detail view including line items."""
+    """Admin/TU detail view including line items."""
     submission = _get_submission(db, submission_id)
     if not submission:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Pengajuan tidak ditemukan.")
@@ -243,10 +258,10 @@ def get_submission(
 @router.get("/submissions/{submission_id}/export")
 def export_submission(
     submission_id: uuid.UUID,
-    _: User = Depends(require_admin),
+    _: User = Depends(require_roles("admin", "tu")),
     db: Session = Depends(get_db),
 ):
-    """Admin-only DOCX export generated from the configured template."""
+    """Admin/TU DOCX export generated from the configured template."""
     submission = _get_submission(db, submission_id)
     if not submission:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Pengajuan tidak ditemukan.")

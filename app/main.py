@@ -6,6 +6,7 @@ from sqlalchemy import func, select
 from app.core.config import get_settings
 from app.core.database import SessionLocal
 from app.core.security import hash_password
+from app.modules.arsip_surat.router import router as arsip_surat_router
 from app.modules.attendance.router import router as attendance_router
 from app.modules.auth.models import User
 from app.modules.auth.router import router as auth_router
@@ -16,6 +17,7 @@ from app.modules.sarpras.router import router as sarpras_router
 from app.modules.students.router import router as students_router
 from app.modules.teaching.models import EducationLevel
 from app.modules.teaching.router import router as teaching_router
+from app.modules.tu.router import router as tu_router
 
 
 def seed_initial_admin() -> None:
@@ -82,3 +84,5 @@ app.include_router(reports_router, prefix="/api")
 app.include_router(grades_router, prefix="/api")
 app.include_router(teaching_router, prefix="/api")
 app.include_router(sarpras_router, prefix="/api")
+app.include_router(arsip_surat_router, prefix="/api")
+app.include_router(tu_router, prefix="/api")

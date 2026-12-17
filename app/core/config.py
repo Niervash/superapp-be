@@ -22,6 +22,8 @@ class Settings(BaseSettings):
     SEED_ADMIN_PASSWORD: str = "admin12345"
 
     SARPRAS_TEMPLATE_PATH: str = ""
+    ARSIP_UPLOAD_DIR: str = "storage/arsip-surat"
+    ARSIP_MAX_DOCUMENT_MB: int = 10
 
     @field_validator("DATABASE_URL", mode="before")
     @classmethod

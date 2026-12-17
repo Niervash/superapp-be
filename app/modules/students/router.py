@@ -4,7 +4,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.core.database import get_db
-from app.core.deps import get_current_user, require_admin
+from app.core.deps import require_admin, require_roles
 from app.modules.auth.models import User
 from app.modules.students.models import Classroom, Student
 from app.modules.teaching.models import EducationLevel
@@ -62,7 +62,7 @@ def _validate_level_and_grade(
 def list_classrooms(
     active_only: bool = Query(default=False),
     education_level_id: uuid.UUID | None = Query(default=None),
-    _: User = Depends(get_current_user),
+    _: User = Depends(require_roles("admin", "petugas", "pengguna")),
     db: Session = Depends(get_db),
 ):
     stmt = select(Classroom).options(joinedload(Classroom.education_level))
@@ -156,7 +156,7 @@ def list_students(
     active: bool | None = Query(default=None),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=200),
-    _: User = Depends(get_current_user),
+    _: User = Depends(require_roles("admin", "petugas", "pengguna")),
     db: Session = Depends(get_db),
 ):
     base_stmt = select(Student, Classroom.name).join(Classroom, Student.classroom_id == Classroom.id)

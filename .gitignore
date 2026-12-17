@@ -42,3 +42,6 @@ htmlcov/
 Thumbs.db
 .vscode/
 .idea/
+
+# Arsip surat uploaded documents
+storage/
