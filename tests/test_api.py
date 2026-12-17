@@ -2167,18 +2167,27 @@ def test_tu_role_arsip_surat_security_and_dashboard(
         surat_005["letter_number"]
     }
 
-    # A letter without a document cannot be promoted to Diterbitkan.
-    for surat in (surat_004, surat_005):
+    # Diterbitkan does not require a document; TU can publish a number only.
+    for surat, original_status in (
+        (surat_004, "Dibatalkan"),
+        (surat_005, "Tidak Terpakai"),
+    ):
         no_doc_publish = client.patch(
             f"/api/arsip-surat/{surat['id']}",
             data={"status": "Diterbitkan"},
             headers=tu_headers,
         )
-        assert no_doc_publish.status_code == 422, no_doc_publish.text
-    missing_doc_create = create_surat(
-        sk["id"], "2026-12-21", "Tanpa Dokumen", "Diterbitkan", "semua_guru"
-    )
-    assert missing_doc_create.status_code == 422
+        assert no_doc_publish.status_code == 200, no_doc_publish.text
+        assert no_doc_publish.json()["status"] == "Diterbitkan"
+        assert no_doc_publish.json()["has_document"] is False
+        assert no_doc_publish.json()["issued_at"] is not None
+        restored = client.patch(
+            f"/api/arsip-surat/{surat['id']}",
+            data={"status": original_status},
+            headers=tu_headers,
+        )
+        assert restored.status_code == 200, restored.text
+        assert restored.json()["status"] == original_status
     assert len(list_tu()) == 5
 
     # File validation failures never consume a sequence number.

@@ -600,11 +600,6 @@ async def create_arsip_surat(
     category = _get_active_category_for_letter(db, category_id)
     setting = _get_jenjang_setting(db, jenjang)
     clean_subject = _clean_required_text(subject, "Perihal surat", 500)
-    if status_value == "Diterbitkan" and document is None:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Dokumen wajib diunggah untuk surat berstatus Diterbitkan.",
-        )
 
     stored = None
     if document is not None:
@@ -716,14 +711,6 @@ async def update_arsip_surat(
     clean_subject = surat.subject
     if subject is not None:
         clean_subject = _clean_required_text(subject, "Perihal surat", 500)
-
-    next_status = status_value if status_value is not None else surat.status
-    has_existing_document = bool(surat.document_storage_name)
-    if next_status == "Diterbitkan" and not has_existing_document and document is None:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Dokumen wajib diunggah sebelum surat berstatus Diterbitkan.",
-        )
 
     stored = None
     if document is not None:
